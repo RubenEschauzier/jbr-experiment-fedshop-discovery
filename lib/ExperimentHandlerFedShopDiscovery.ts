@@ -31,6 +31,7 @@ export class ExperimentHandlerFedShopDiscovery extends ExperimentHandler<Experim
       serverLogLevel: 'warn',
       virtuosoBuffersMain: 340000,
       virtuosoBuffersKnown: 85000,
+      virtuosoIriCacheSize: 10000000,
       readinessTimeout: 600,
       queryRunnerReplication: 3,
       queryRunnerWarmupRounds: 1,

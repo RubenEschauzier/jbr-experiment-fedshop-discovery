@@ -193,6 +193,9 @@ export function flatten(proxy: Record<string, any>): Record<string, number> {
     httpRequests: proxy.total.requests,
     bytes: proxy.total.bytes,
     requestErrors: proxy.total.errors,
+    // Requests the engine closed before their answer ended (status 499 at the proxy); absent from proxies
+    // older than 2026-11-30
+    requestsAborted: proxy.total.aborted ?? 0,
   };
   for (const [ group, prefix ] of [ [ 'known_sources', 'known' ], [ 'discovered_sources', 'discovered' ] ]) {
     const c = proxy[group];

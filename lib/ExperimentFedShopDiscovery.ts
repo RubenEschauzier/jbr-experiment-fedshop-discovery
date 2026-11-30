@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import * as Path from 'node:path';
+import { PassThrough } from 'node:stream';
 import Dockerode from 'dockerode';
 import * as fs from 'fs-extra';
 import type {
   DockerContainerHandler,
+  DockerResourceConstraints,
   Experiment,
   Hook,
   ICleanTargets,
@@ -53,6 +55,34 @@ const VIRTUOSO_ENV = [
 ];
 
 /**
+ * The number of ways Virtuoso splits its IRI and IRI prefix caches into (rdf_core.c, nic_set_n_ways). A way evicts
+ * once it holds more than its share of the cache, so a cache evicts before it is full as a whole.
+ */
+const IRI_CACHE_WAYS = 64;
+
+/**
+ * Whether a Virtuoso IRI or IRI prefix cache of the given size holds the given number of entries without ever
+ * evicting: the fullest of its ways, with the entries hashed over them at random, stays within its share. The bound
+ * on the fullest way is its mean plus five standard deviations (the count per way is about Poisson).
+ */
+export function iriCacheHolds(entries: number, size: number): boolean {
+  const mean = entries / IRI_CACHE_WAYS;
+  return mean + 5 * Math.sqrt(mean) + 1 <= Math.floor(size / IRI_CACHE_WAYS);
+}
+
+/**
+ * The smallest IriCacheSize whose IRI cache holds the given IRIs and whose prefix cache (a tenth of it) holds the
+ * given prefixes, by iriCacheHolds.
+ */
+export function minimalIriCacheSize(iris: number, prefixes: number): number {
+  const sizeFor = (entries: number): number => {
+    const mean = entries / IRI_CACHE_WAYS;
+    return IRI_CACHE_WAYS * Math.ceil(mean + 5 * Math.sqrt(mean) + 2);
+  };
+  return Math.max(sizeFor(iris), 10 * sizeFor(prefixes));
+}
+
+/**
  * The ports of the service listeners a Virtuoso load script defines, as a value of the
  * net.ipv4.ip_local_reserved_ports sysctl (e.g. 44300-44339), or undefined when it defines none.
  * The listeners' ports lie in Linux's ephemeral port range (32768-60999): without the reservation, a
@@ -97,6 +127,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
   public readonly serverLogLevel: string;
   public readonly virtuosoBuffersMain: number;
   public readonly virtuosoBuffersKnown: number;
+  public readonly virtuosoIriCacheSize: number;
+  public readonly virtuosoResourcesMain: DockerResourceConstraints | undefined;
+  public readonly virtuosoResourcesKnown: DockerResourceConstraints | undefined;
+  public readonly cssResources: DockerResourceConstraints | undefined;
   public readonly readinessTimeout: number;
   public readonly queryRunnerReplication: number;
   public readonly queryRunnerWarmupRounds: number;
@@ -125,6 +159,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
     this.serverLogLevel = options.serverLogLevel;
     this.virtuosoBuffersMain = options.virtuosoBuffersMain;
     this.virtuosoBuffersKnown = options.virtuosoBuffersKnown;
+    this.virtuosoIriCacheSize = options.virtuosoIriCacheSize ?? 10_000_000;
+    this.virtuosoResourcesMain = options.virtuosoResourcesMain;
+    this.virtuosoResourcesKnown = options.virtuosoResourcesKnown;
+    this.cssResources = options.cssResources;
     this.readinessTimeout = options.readinessTimeout;
     this.queryRunnerReplication = options.queryRunnerReplication;
     this.queryRunnerWarmupRounds = options.queryRunnerWarmupRounds;
@@ -180,6 +218,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
 
       // Wait for all started processes
       await this.waitForHealth(context);
+      await this.checkIriCaches(context);
 
       const instances = (await readQueryInstances(generated, this.queryForm))
         .filter(instance => this.queryInstances.length === 0 || this.queryInstances.includes(Number(instance.id)));
@@ -322,6 +361,8 @@ export class ExperimentFedShopDiscovery implements Experiment {
         await this.runGenerator(context, 'workload', [
           'build-workload', `serving-plan --documents-host ${CONTAINERS.css}`,
         ], network);
+        // The databases are loaded now (the workload step waits for them)
+        await this.checkIriCaches(context);
       } finally {
         for (const handler of virtuoso) {
           await handler.container.stop({ t: 120 }).catch(() => {
@@ -379,12 +420,17 @@ export class ExperimentFedShopDiscovery implements Experiment {
 
   /**
    * Both Virtuoso containers, with their database in a volume. withLoad: the volume is new, and the
-   * container loads its graphs and defines its services on first start (initdb.d).
+   * container loads its graphs and defines its services on first start (initdb.d). The resource
+   * constraints only apply when serving: loading is not measured, and would only take longer.
    */
   private async startVirtuoso(context: ITaskContext, network: string, withLoad: boolean): Promise<DockerContainerHandler[]> {
     const benchmark = Path.join(context.experimentPaths.generated, 'benchmark');
     const handlers: DockerContainerHandler[] = [];
-    for (const [ which, buffers ] of [ [ 'main', this.virtuosoBuffersMain ], [ 'known', this.virtuosoBuffersKnown ] ] as const) {
+    const containers = [
+      [ 'main', this.virtuosoBuffersMain, this.virtuosoResourcesMain ],
+      [ 'known', this.virtuosoBuffersKnown, this.virtuosoResourcesKnown ],
+    ] as const;
+    for (const [ which, buffers, resources ] of containers) {
       const loadScript = Path.join(benchmark, 'virtuoso', which, 'load.sql');
       const reserved = reservedPorts(await fs.readFile(loadScript, 'utf8'));
       await context.docker.containerCreator.remove(CONTAINERS[which]);
@@ -395,6 +441,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
           ...VIRTUOSO_ENV,
           `VIRT_Parameters_NumberOfBuffers=${buffers}`,
           `VIRT_Parameters_MaxDirtyBuffers=${Math.round(buffers * 0.75)}`,
+          `VIRT_Parameters_IriCacheSize=${this.virtuosoIriCacheSize}`,
         ],
         hostConfig: {
           Binds: [
@@ -409,6 +456,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
           NetworkMode: network,
           ...reserved ? { Sysctls: { 'net.ipv4.ip_local_reserved_ports': reserved }} : {},
         },
+        resourceConstraints: withLoad ? undefined : resources,
         logFilePath: withLoad ?
           Path.join(context.experimentPaths.generated, 'logs', `virtuoso-${which}-load.txt`) :
           Path.join(context.experimentPaths.output, 'logs', `virtuoso-${which}.txt`),
@@ -433,6 +481,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
         Binds: [ `${Path.join(context.experimentPaths.generated, 'benchmark', 'web')}:${serving.web_dir}:ro` ],
         NetworkMode: network,
       },
+      resourceConstraints: this.cssResources,
       logFilePath: Path.join(context.experimentPaths.output, 'logs', 'css.txt'),
       statsFilePath: Path.join(context.experimentPaths.output, 'stats-css.csv'),
     });
@@ -521,6 +570,91 @@ export class ExperimentFedShopDiscovery implements Experiment {
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
     throw new Error(`The servers were not ready after ${this.readinessTimeout} s: ${last}`);
+  }
+
+  /**
+   * Checks that the IRI and IRI prefix caches of both running Virtuoso containers hold every IRI and prefix of their
+   * data, so that they never evict: evicting from them under concurrent queries corrupts IRIs in answers (another
+   * IRI's prefix, or other memory, in front of the local name) until Virtuoso restarts, which loses rows without an
+   * error (found 2026-11-30, in 7.2.13 and 7.2.17). Fails, naming the parameter to raise, when the data has grown
+   * past them. The cache size is read from the database's virtuoso.ini, which is what Virtuoso runs with.
+   */
+  private async checkIriCaches(context: ITaskContext): Promise<void> {
+    const tooSmall: string[] = [];
+    let needed = 0;
+    for (const which of [ 'main', 'known' ] as const) {
+      const container = CONTAINERS[which];
+      let counts = '';
+      // The SQL port can take a moment longer than the HTTP services to accept connections
+      for (let attempt = 0; attempt < 30; attempt++) {
+        counts = await this.execIn(container, [
+          'isql', '1111', 'dba', 'dba',
+          `exec=select 'IRIS', count(*) from DB.DBA.RDF_IRI; select 'PREFIXES', count(*) from DB.DBA.RDF_PREFIX;`,
+        ]);
+        if (!counts.includes('Connect failed')) {
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      const iris = Number(/^IRIS\s+(\d+)\s*$/mu.exec(counts)?.[1]);
+      const prefixes = Number(/^PREFIXES\s+(\d+)\s*$/mu.exec(counts)?.[1]);
+      if (!Number.isFinite(iris) || !Number.isFinite(prefixes)) {
+        throw new Error(`Could not count the IRIs and IRI prefixes of ${container}: ${counts}`);
+      }
+      const ini = await this.execIn(container, [ 'cat', '/database/virtuoso.ini' ]);
+      const configured = Number(/^\s*IriCacheSize\s*=\s*(\d+)/mu.exec(ini)?.[1] ?? 0);
+      const buffers = Number(/^\s*NumberOfBuffers\s*=\s*(\d+)/mu.exec(ini)?.[1] ?? 0);
+      // Virtuoso's own default below 101 (rdf_core.c)
+      const size = configured > 100 ? configured : Math.min(500_000, Math.floor(buffers / 2));
+      const prefixSize = Math.floor(size / 10);
+      if (configured !== this.virtuosoIriCacheSize) {
+        context.logger.warn(`virtuosoIriCacheSize is ${this.virtuosoIriCacheSize}, but the ${which} database was ` +
+          `created with IriCacheSize ${configured || 'unset'}: it takes effect with jbr prepare -f`);
+      }
+      const holds = iriCacheHolds(iris, size) && iriCacheHolds(prefixes, prefixSize);
+      context.logger.info(`Virtuoso ${which}: ${iris} IRIs and ${prefixes} IRI prefixes; IriCacheSize ${size} ` +
+        `(prefix cache ${prefixSize}): ${holds ? 'holds them' : 'TOO SMALL'}`);
+      if (!holds) {
+        tooSmall.push(`  ${container}: ${iris} IRIs and ${prefixes} IRI prefixes, for an IRI cache of ${size} and ` +
+          `a prefix cache of ${prefixSize}`);
+        needed = Math.max(needed, minimalIriCacheSize(iris, prefixes));
+      }
+    }
+    if (tooSmall.length > 0) {
+      const suggested = Math.ceil(2 * needed / 1_000_000) * 1_000_000;
+      throw new Error([
+        '',
+        '!!! The benchmark\'s data has become too big for Virtuoso\'s IRI caches !!!',
+        ...tooSmall,
+        'Under concurrent queries, Virtuoso corrupts IRIs in its answers when it evicts from these caches, which loses ' +
+        'rows without an error.',
+        this.virtuosoIriCacheSize >= needed ?
+          `"virtuosoIriCacheSize" (${this.virtuosoIriCacheSize}) is large enough, but the databases were created ` +
+          'with a smaller value: run jbr prepare -f, as the setting is written into the databases when they are created.' :
+          `Increase "virtuosoIriCacheSize" (now ${this.virtuosoIriCacheSize}) to at least ${needed}, for example ` +
+          `${suggested}, in jbr-experiment.json, or in jbr-experiment.json.template for an experiment with ` +
+          'combinations, and run jbr prepare -f: the setting is written into the databases when they are created.',
+        '',
+      ].join('\n'));
+    }
+  }
+
+  /**
+   * Runs a command in a running container and returns its output (stdout and stderr).
+   */
+  private async execIn(container: string, command: string[]): Promise<string> {
+    const exec = await this.dockerode.getContainer(container)
+      .exec({ Cmd: command, AttachStdout: true, AttachStderr: true });
+    const stream = await exec.start({ hijack: true, stdin: false });
+    const output = new PassThrough();
+    const chunks: Buffer[] = [];
+    output.on('data', (chunk: Buffer) => chunks.push(chunk));
+    this.dockerode.modem.demuxStream(stream, output, output);
+    await new Promise<void>((resolve, reject) => {
+      stream.on('end', () => resolve());
+      stream.on('error', reject);
+    });
+    return Buffer.concat(chunks).toString('utf8');
   }
 
   // ----- names -----
@@ -625,6 +759,28 @@ export interface IExperimentFedShopDiscoveryArgs {
    * Virtuoso NumberOfBuffers of the known container (the known publishers' graphs and services).
    */
   virtuosoBuffersKnown: number;
+  /**
+   * Virtuoso IriCacheSize of both containers: its IRI cache holds this many IRIs, its IRI prefix cache a tenth.
+   * Both have to hold every IRI and prefix of the data, as evicting from them under concurrent queries corrupts IRIs
+   * in answers (since 2026-11-30); prepare and run check that they do. Takes effect when the databases are created
+   * (jbr prepare -f).
+   * @default {10000000}
+   */
+  virtuosoIriCacheSize?: number;
+  /**
+   * CPU and memory limits of the main Virtuoso container (the discovered services) while serving;
+   * absent is unlimited.
+   */
+  virtuosoResourcesMain?: DockerResourceConstraints;
+  /**
+   * CPU and memory limits of the known Virtuoso container (the known services) while serving; absent
+   * is unlimited.
+   */
+  virtuosoResourcesKnown?: DockerResourceConstraints;
+  /**
+   * CPU and memory limits of the Solid server; absent is unlimited.
+   */
+  cssResources?: DockerResourceConstraints;
   /**
    * Seconds to wait for the servers to answer before running queries.
    */

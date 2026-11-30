@@ -31,6 +31,8 @@ All on one Docker network, with the generated directory mounted at `/generated`:
 
 Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
 
+Virtuoso's settings (`VIRTUOSO_ENV` in `lib/ExperimentFedShopDiscovery.ts`, the buffers and `virtuosoIriCacheSize`) are written into each database's `virtuoso.ini` when the database is created, so a change to them takes effect after `jbr prepare -f`. Since 2026-11-30 `IriCacheSize` is set (`virtuosoIriCacheSize`, default 10000000), and after loading (`prepare`) and before the queries (`run`) the experiment counts each container's IRIs and IRI prefixes and stops with an error naming the value to set when the caches cannot hold them all: Virtuoso splits each cache into 64 ways that evict separately, so the check asks that the fullest way, with the entries hashed at random, stays within its share. *Why:* by default Virtuoso caches NumberOfBuffers / 2 IRIs and a tenth of that in IRI prefixes, fewer than the benchmark has (every document is a prefix), and under concurrent queries evicting from these caches corrupts IRIs in answers: another IRI's prefix, or other memory, ends up in front of the local name, until Virtuoso restarts. Such an answer looks complete, so rows were lost without an error (q15 instance 0 lost half its rows in one run), and at larger pod sizes Virtuoso crashed. Seen with 7.2.13 and 7.2.17; with caches that never evict, a replay of 264,000 logged queries at 128 at a time gave no wrong answer in two rounds, where it did within the first round before.
+
 ## What `run` does
 
 1. Starts both Virtuoso containers (from their volumes), the Solid server (`fedshop-css`), the engine hook and the counting proxy, on one network. The proxy's container is named after the host of `base_url` (`fedshop-proxy`), so every IRI and endpoint in the data resolves to it on the network. The proxy's control API is published on the host (`proxyControlPort`).
@@ -74,7 +76,7 @@ For Comunica, use a link-traversal build and set it up as SolidBench's jbr exper
 Per execution:
 
 - **Correctness:** `referenceRows`, `distinctRows`, `correctRows`, `recall`, `precision`, `complete`. Rows are compared as sets over the reference's variables, numbers normalized.
-- **Requests:** `httpRequests`, `bytes`, `requestErrors`, and for `known` and `discovered` sources: `Requests`, `Documents`, `StorageRoots`, `Containers`, `Sparql` (for example `discoveredSparql`).
+- **Requests:** `httpRequests`, `bytes`, `requestErrors` (status 500 and up at the proxy), `requestsAborted` (closed by the engine before the answer ended, status 499; since 2026-11-30, as a lost answer showed no error otherwise), and for `known` and `discovered` sources: `Requests`, `Documents`, `StorageRoots`, `Containers`, `Sparql` (for example `discoveredSparql`).
 - **Resources:** for `engine`, `css`, `knownEndpoints`, `discoveredEndpoints` and `proxy`: `CpuSeconds` and `CpuAvg` (exact), `CpuMin`, `CpuMax`, `MemoryAvg`, `MemoryMin`, `MemoryMax` (sampled every `proxy.sample_ms`). 100% CPU is one core.
 
 ## Parameters (`jbr-experiment.json`)
@@ -90,8 +92,10 @@ Per execution:
 | `queryInstances` | `[]` | the instances of every template to run, such as `[0]` for one query per template; empty runs all |
 | `endpointUrl` | `http://localhost:3001/sparql` | the engine's endpoint, from the host |
 | `proxyControlPort` | 3999 | host port of the proxy's control API |
-| `proxyRequestLog` | false | write every request to `output/proxy-requests.jsonl` |
+| `proxyRequestLog` | false | write every request to `output/proxy-requests.jsonl`, with when the server began to answer and, for SPARQL, the query (see the header of `proxy.js`) |
 | `virtuosoBuffersMain` / `virtuosoBuffersKnown` | 340000 / 85000 | Virtuoso's page cache per container, in 8 KB pages (≈2.7 GB / 0.7 GB); `MaxDirtyBuffers` is 3/4 of it |
+| `virtuosoIriCacheSize` | 10000000 | Virtuoso's `IriCacheSize` in both containers: its IRI cache holds this many IRIs, its IRI prefix cache a tenth (≈300 MB per container at the default). Both must hold all of the data's IRIs and prefixes; `prepare` and `run` check that they do and stop with the value to set when they don't (see "What `prepare` does"). Takes effect with `jbr prepare -f` |
+| `virtuosoResourcesMain` / `virtuosoResourcesKnown` / `cssResources` | absent (unlimited) | CPU and memory caps per container while serving, as for the engine hook: `{"@type": "StaticDockerResourceConstraints", "cpu_percentage": 200}` is two cores. Keep the caps plus the engine's at or below the host's cores, so no container can take another's |
 | `readinessTimeout` | 600 | seconds to wait for the servers |
 | `queryRunner*`, `queryTimeoutFallback` | | as in other jbr experiments |
 
