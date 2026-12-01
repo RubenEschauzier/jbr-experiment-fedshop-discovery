@@ -8,10 +8,14 @@ import * as fs from 'fs-extra';
  *   are the seed documents, the documents of the query's own IRIs and those of the instance's seeds.txt.
  * - plain (plain.sparql): no SERVICE clauses; the sources are the seed documents and the known
  *   endpoints, so the engine selects sources itself.
+ * - federation (plain.sparql): the plain query, with every publisher's endpoint as its sources (known or not) and no
+ *   documents: the federation is given up front, as a federation engine such as FedX expects. Data of publishers
+ *   without an endpoint is out of its reach, so its answers can be incomplete.
  */
 export const FORMS: Record<string, { query: string; reference: string }> = {
   service: { query: 'injected.sparql', reference: 'results.csv' },
   plain: { query: 'plain.sparql', reference: 'plain-results.csv' },
+  federation: { query: 'plain.sparql', reference: 'plain-results.csv' },
 };
 
 /**
@@ -92,6 +96,9 @@ export async function writeQueryInstances(
   const knownEndpoints = Object.values(publishers)
     .filter(p => p.known && p.endpoint)
     .map(p => ({ type: 'sparql', value: p.endpoint! }));
+  const allEndpoints = Object.values(publishers)
+    .filter(p => p.endpoint)
+    .map(p => ({ type: 'sparql', value: p.endpoint! }));
   const namespaces = Object.fromEntries(knownEndpoints.map(({ value }) =>
     [ value, [ publishers[byEndpoint.get(value)!].storage ]]));
 
@@ -118,12 +125,16 @@ export async function writeQueryInstances(
         name: template,
         id: dir.split('_')[1],
         queryFile: Path.relative(generated, Path.join(instanceDir, files.query)),
-        context: {
-          sources: [ ...seeds, ...form === 'plain' ? knownEndpoints : [] ],
-          lenient: true,
-          ...sourceNamespaces && form === 'plain' ? { [SOURCE_NAMESPACES]: namespaces } : {},
-        },
-        known: [ ...new Set((form === 'plain' ? knownEndpoints.map(e => e.value) : services)
+        context: form === 'federation' ?
+            { sources: allEndpoints, lenient: true } :
+            {
+              sources: [ ...seeds, ...form === 'plain' ? knownEndpoints : [] ],
+              lenient: true,
+              ...sourceNamespaces && form === 'plain' ? { [SOURCE_NAMESPACES]: namespaces } : {},
+            },
+        // The proxy counts the same publishers as known in the plain and the federation form, so that their known
+        // and discovered requests compare
+        known: [ ...new Set((form === 'service' ? services : knownEndpoints.map(e => e.value))
           .map(e => byEndpoint.get(e))
           .filter((n): n is string => Boolean(n))) ].sort(),
         reference: Path.relative(generated, Path.join(instanceDir, files.reference)),

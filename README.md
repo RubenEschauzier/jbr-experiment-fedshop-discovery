@@ -29,7 +29,7 @@ All on one Docker network, with the generated directory mounted at `/generated`:
 2. **Data and documents.** The generator runs `catalog`, `members`, `publish`, `fragment` and `load-scripts`. With `dataGenerationCommand`, that command replaces `catalog`, `members` and `publish` (see "Other data and workloads").
 3. **Query services.** Both Virtuoso containers start on new database volumes and load their graphs on first start, from the scripts of step 2 (`initdb.d`): the main container every publisher's graph and the discoverable publishers' services, the known container the known publishers' graphs and services.
 4. **Workload.** The generator runs `build-workload` (which also writes every instance's plain form) and `serving-plan` against the running containers, then they stop. Their databases stay in Docker volumes for `run`. With `workloadGenerationCommand`, that command replaces `build-workload`, and the generator then waits for the load and checks it as `build-workload` does before it runs `serving-plan`.
-5. **Query sets.** `generated/queries/service.json` and `plain.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
+5. **Query sets.** `generated/queries/service.json`, `plain.json` and `federation.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
 
 Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs, and the generation commands when they are set. `prepare` stops with an error when the commands it records differ from the experiment's, so a changed command never runs against data it didn't make. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
 
@@ -71,6 +71,13 @@ The engine is the `hookSparqlEndpoint` hook, a SPARQL endpoint on the experiment
 |---|---|
 | `service` | the seed documents (the documents of the query's own IRIs, and the instance's `seeds.txt` if it has one); the `SERVICE` clauses name the known endpoints |
 | `plain` | the seed documents and the known SPARQL endpoints |
+| `federation` | every publisher's SPARQL endpoint, known or not, and no documents (since 0.5.0) |
+
+The `federation` form is for federation engines such as FedX, which expect the federation up front and do not
+traverse: it runs the plain query, scored against the plain reference. Publishers without an endpoint (in FedShop the
+taxonomy and the reviewers, and every publisher a services share leaves out) are out of its reach, so its answers can
+be incomplete; compare its times with other forms only on the queries it answers completely (`complete`, `recall` in
+`query-executions.csv`). The proxy counts the same publishers as known as in the plain form.
 
 With `sourceNamespaces` (the default), the `plain` context also maps every endpoint to its publisher's storage (`@comunica/bus-rdf-resolve-hypermedia-links:sourceNamespaces`), so a link-traversal engine accesses a known publisher only through its endpoint and never fetches its documents. Engines that don't know the key ignore it.
 
@@ -113,7 +120,7 @@ Per execution:
 | `configOverrides` | `input/discovery-overrides.yaml` | the benchmark's parameters |
 | `dataGenerationCommand` | absent | a shell command that writes the data instead of `catalog`, `members` and `publish` (see "Other data and workloads") |
 | `workloadGenerationCommand` | absent | a shell command that writes the workload instead of `build-workload` (see "Other data and workloads") |
-| `queryForm` | `plain` | `service` or `plain` |
+| `queryForm` | `plain` | `service`, `plain` or `federation` (see "Engine") |
 | `sourceNamespaces` | true | map every endpoint among a query's sources to its publisher's storage (see "Engine") |
 | `queryInstances` | `[]` | the instances of every template to run, such as `[0]` for one query per template; empty runs all |
 | `endpointUrl` | `http://localhost:3001/sparql` | the engine's endpoint, from the host |

@@ -857,8 +857,9 @@ export interface IExperimentFedShopDiscoveryArgs {
    */
   workloadGenerationCommand?: string;
   /**
-   * Which form of the queries to run: 'service' (SERVICE clauses name the known endpoints) or
-   * 'plain' (no SERVICE clauses; the known endpoints are given as sources).
+   * Which form of the queries to run: 'service' (SERVICE clauses name the known endpoints), 'plain' (no SERVICE
+   * clauses; the known endpoints are given as sources) or 'federation' (the plain query with every endpoint as its
+   * sources and no documents, for federation engines such as FedX).
    */
   queryForm: string;
   /**
