@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as Path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -24,6 +25,16 @@ import { FORMS, readQueryInstances, readReference, writeQueryInstances } from '.
 const GENERATED = '/generated';
 /** The generator's CLI inside its image. */
 const CLI = '/fedshop/.venv/bin/fedshop-discovery';
+/**
+ * Waits until both Virtuoso containers have loaded their graphs and checks them against publishers.json, as
+ * build-workload does before it starts (the generator's store.start and store.check). Run in the generator image,
+ * with the config and the overrides as arguments.
+ */
+const WAIT_FOR_LOAD = '/fedshop/.venv/bin/python -c \'import sys; ' +
+  'from fedshop.discovery import store; ' +
+  'from fedshop.discovery.common import DiscoveryConfig, load_publishers; ' +
+  'c = DiscoveryConfig(sys.argv[1], sys.argv[2:]); ' +
+  'store.start(c); store.check(c, load_publishers(c))\'';
 /** The proxy's control port inside its container. */
 const CONTROL_PORT = 3999;
 const CONTAINERS = {
@@ -118,6 +129,8 @@ export class ExperimentFedShopDiscovery implements Experiment {
   public readonly virtuosoImage: string;
   public readonly fedshopConfig: string;
   public readonly configOverrides: string;
+  public readonly dataGenerationCommand: string | undefined;
+  public readonly workloadGenerationCommand: string | undefined;
   public readonly queryForm: string;
   public readonly sourceNamespaces: boolean;
   public readonly queryInstances: number[];
@@ -150,6 +163,8 @@ export class ExperimentFedShopDiscovery implements Experiment {
     this.virtuosoImage = options.virtuosoImage;
     this.fedshopConfig = options.fedshopConfig;
     this.configOverrides = options.configOverrides;
+    this.dataGenerationCommand = options.dataGenerationCommand || undefined;
+    this.workloadGenerationCommand = options.workloadGenerationCommand || undefined;
     this.queryForm = options.queryForm;
     this.sourceNamespaces = options.sourceNamespaces ?? true;
     this.queryInstances = options.queryInstances ?? [];
@@ -183,6 +198,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
     if (forceOverwriteGenerated || !await fs.pathExists(this.markerPath(context))) {
       await this.generate(context);
     } else {
+      await this.checkGeneratedBy(context);
       context.logger.info(`Benchmark already generated in ${generated}`);
     }
     for (const form of Object.keys(FORMS)) {
@@ -344,10 +360,20 @@ export class ExperimentFedShopDiscovery implements Experiment {
     const networkHandler = await context.docker.networkCreator.create({ Name: this.networkName(context) });
     const network = networkHandler.network.id;
     try {
-      context.logger.info('Generating data and documents (catalog, members, publish, fragment, load-scripts)');
-      await this.runGenerator(context, 'data', [
-        'catalog', 'members', 'publish', 'fragment', 'load-scripts',
-      ], network);
+      if (this.dataGenerationCommand) {
+        context.logger.info(`Generating data with dataGenerationCommand: ${this.dataGenerationCommand}`);
+        await this.runCommand(context, 'data-generation', this.dataGenerationCommand);
+        await this.checkPublishers(context);
+        context.logger.info('Generating documents (fragment, load-scripts)');
+        await this.runGenerator(context, 'data', [
+          'fragment', 'load-scripts',
+        ].map(step => this.generatorStep(step)), network);
+      } else {
+        context.logger.info('Generating data and documents (catalog, members, publish, fragment, load-scripts)');
+        await this.runGenerator(context, 'data', [
+          'catalog', 'members', 'publish', 'fragment', 'load-scripts',
+        ].map(step => this.generatorStep(step)), network);
+      }
 
       context.logger.info('Loading both Virtuoso containers');
       for (const which of [ 'main', 'known' ]) {
@@ -357,10 +383,21 @@ export class ExperimentFedShopDiscovery implements Experiment {
       }
       const virtuoso = await this.startVirtuoso(context, network, true);
       try {
-        context.logger.info('Selecting the workload (build-workload, serving-plan)');
-        await this.runGenerator(context, 'workload', [
-          'build-workload', `serving-plan --documents-host ${CONTAINERS.css}`,
-        ], network);
+        if (this.workloadGenerationCommand) {
+          // While Virtuoso loads: the command doesn't query it
+          context.logger.info(`Generating the workload with workloadGenerationCommand: ${this.workloadGenerationCommand}`);
+          await this.runCommand(context, 'workload-generation', this.workloadGenerationCommand);
+          context.logger.info('Waiting for the load and writing the serving plan (serving-plan)');
+          await this.runGenerator(context, 'workload', [
+            `${WAIT_FOR_LOAD} ${this.fedshopConfig} ${this.overridesArgs().join(' ')}`,
+            this.generatorStep(`serving-plan --documents-host ${CONTAINERS.css}`),
+          ], network);
+        } else {
+          context.logger.info('Selecting the workload (build-workload, serving-plan)');
+          await this.runGenerator(context, 'workload', [
+            'build-workload', `serving-plan --documents-host ${CONTAINERS.css}`,
+          ].map(step => this.generatorStep(step)), network);
+        }
         // The databases are loaded now (the workload step waits for them)
         await this.checkIriCaches(context);
       } finally {
@@ -379,25 +416,111 @@ export class ExperimentFedShopDiscovery implements Experiment {
       generatorImageId: await this.imageId(this.generatorImage),
       virtuosoImage: this.virtuosoImage,
       virtuosoImageId: await this.imageId(this.virtuosoImage),
+      dataGenerationCommand: this.dataGenerationCommand,
+      workloadGenerationCommand: this.workloadGenerationCommand,
       generatedAt: new Date().toISOString(),
     }, { spaces: 2 });
   }
 
   /**
-   * Run fedshop-discovery steps in the generator image, with the overrides; fails if a step fails.
-   * Files it writes are given to the user running jbr.
+   * Fails when the generated directory was made by other generation commands than the experiment's: prepare would
+   * otherwise keep data or a workload that the experiment no longer describes. Without commands, as the marker of a
+   * generation without them records none, this always passes.
    */
-  private async runGenerator(context: ITaskContext, label: string, steps: string[], network: string): Promise<void> {
+  private async checkGeneratedBy(context: ITaskContext): Promise<void> {
+    const marker: Record<string, unknown> = await fs.readJson(this.markerPath(context)).catch(() => ({}));
+    const differ = [ 'dataGenerationCommand', 'workloadGenerationCommand' ] as const;
+    const changed = differ.filter(key => (marker[key] || undefined) !== this[key]);
+    if (changed.length > 0) {
+      throw new Error([
+        `${context.experimentPaths.generated} was generated with other generation commands than the experiment's:`,
+        ...changed.map(key => `  ${key}: generated with ${JSON.stringify(marker[key] ?? null)}, ` +
+          `now ${JSON.stringify(this[key] ?? null)}`),
+        'Run jbr prepare -f to generate it again.',
+      ].join('\n'));
+    }
+  }
+
+  /**
+   * Runs a generation command on the host, in the experiment's directory, with $GENERATED set to the generated
+   * directory; fails if it fails. Its output goes to generated/logs/<label>.txt.
+   */
+  private async runCommand(context: ITaskContext, label: string, command: string): Promise<void> {
+    const logFilePath = Path.join(context.experimentPaths.generated, 'logs', `${label}.txt`);
+    const log = await fs.open(logFilePath, 'w');
+    let code: number | null;
+    let signal: NodeJS.Signals | null;
+    try {
+      [ code, signal ] = await new Promise((resolve, reject) => {
+        const child = spawn('sh', [ '-c', command ], {
+          cwd: context.cwd,
+          env: { ...process.env, GENERATED: Path.resolve(context.experimentPaths.generated) },
+          stdio: [ 'ignore', log, log ],
+        });
+        child.on('error', reject);
+        child.on('close', (exitCode, exitSignal) => resolve([ exitCode, exitSignal ]));
+      });
+    } finally {
+      await fs.close(log);
+    }
+    if (code !== 0) {
+      throw new Error(`The ${label} command failed with ${signal ? `signal ${signal}` : `exit code ${code}`}, ` +
+        `see ${logFilePath}`);
+    }
+  }
+
+  /**
+   * Checks that a data generation command wrote what the generator's later steps read: publishers.json and every
+   * publisher's graph file. load-scripts skips a missing file, which would only show as an empty graph after the load.
+   */
+  private async checkPublishers(context: ITaskContext): Promise<void> {
+    const benchmark = Path.join(context.experimentPaths.generated, 'benchmark');
+    const path = Path.join(benchmark, 'publishers.json');
+    if (!await fs.pathExists(path)) {
+      throw new Error(`dataGenerationCommand did not write ${path}`);
+    }
+    const publishers: Record<string, { file?: string }> = await fs.readJson(path);
+    const missing: string[] = [];
+    for (const [ name, info ] of Object.entries(publishers)) {
+      if (!info.file || !await fs.pathExists(Path.join(benchmark, 'data', info.file))) {
+        missing.push(`${name} (${info.file ?? 'no file'})`);
+      }
+    }
+    if (Object.keys(publishers).length === 0 || missing.length > 0) {
+      throw new Error(`dataGenerationCommand wrote ${path}, but ` + (missing.length > 0 ?
+        `not the graph files of ${missing.length} publishers under ${Path.join(benchmark, 'data')}: ` +
+        `${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', ...' : ''}` :
+        'without publishers'));
+    }
+  }
+
+  /**
+   * The overrides files, as the generator's arguments.
+   */
+  private overridesArgs(): string[] {
+    return [ `${GENERATED}/overrides.yaml`, `${GENERATED}/jbr-overrides.yaml` ];
+  }
+
+  /**
+   * A fedshop-discovery step ('<command> [options]') as a shell command in the generator image, with the overrides.
+   */
+  private generatorStep(step: string): string {
+    const cli = `${CLI} ${this.overridesArgs().map(file => `--overrides ${file}`).join(' ')}`;
+    const [ command, ...options ] = step.split(' ');
+    return `${cli} ${command} ${this.fedshopConfig} ${options.join(' ')}`.trim();
+  }
+
+  /**
+   * Run shell commands (fedshop-discovery steps, see generatorStep) in the generator image; fails if one fails.
+   * Files they write are given to the user running jbr.
+   */
+  private async runGenerator(context: ITaskContext, label: string, commands: string[], network: string): Promise<void> {
     const generated = context.experimentPaths.generated;
-    const cli = `${CLI} --overrides ${GENERATED}/overrides.yaml --overrides ${GENERATED}/jbr-overrides.yaml`;
     const owner = `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`;
     const script = [
       'set -e',
       `trap 'chown -R ${owner} ${GENERATED}' EXIT`,
-      ...steps.map(step => {
-        const [ command, ...options ] = step.split(' ');
-        return `${cli} ${command} ${this.fedshopConfig} ${options.join(' ')}`.trim();
-      }),
+      ...commands,
     ].join('\n');
     const logFilePath = Path.join(generated, 'logs', `generator-${label}.txt`);
     await context.docker.containerCreator.remove(CONTAINERS.generator);
@@ -718,6 +841,21 @@ export interface IExperimentFedShopDiscoveryArgs {
    * The benchmark's parameters: a YAML file with keys of the config's discovery section.
    */
   configOverrides: string;
+  /**
+   * A shell command that writes the benchmark's data instead of the generator's catalog, members and publish steps:
+   * $GENERATED/benchmark/publishers.json and every publisher's graph file (data/, at publishers.json's `file`), as
+   * publish writes them. It runs on the host, in the experiment's directory, with $GENERATED set to the generated
+   * directory; its output goes to generated/logs/data-generation.txt. Absent: the generator's own steps.
+   */
+  dataGenerationCommand?: string;
+  /**
+   * A shell command that writes the workload instead of the generator's build-workload step:
+   * $GENERATED/benchmark/workload/q<NN>/instance_<i>/ with the queries and their reference answers (see FORMS), and
+   * optionally seeds.txt, extra sources of the instance. It runs on the host as dataGenerationCommand does, while
+   * Virtuoso loads, which it cannot reach; its output goes to generated/logs/workload-generation.txt. Absent: the
+   * generator's own step.
+   */
+  workloadGenerationCommand?: string;
   /**
    * Which form of the queries to run: 'service' (SERVICE clauses name the known endpoints) or
    * 'plain' (no SERVICE clauses; the known endpoints are given as sources).

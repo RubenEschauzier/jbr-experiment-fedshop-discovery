@@ -5,7 +5,7 @@ import * as fs from 'fs-extra';
 /**
  * The query forms, and the files of an instance that hold each form's query and reference answer.
  * - service (injected.sparql): the query's SERVICE clauses name the known endpoints; the sources
- *   are the seed documents, the documents of the query's own IRIs.
+ *   are the seed documents, the documents of the query's own IRIs and those of the instance's seeds.txt.
  * - plain (plain.sparql): no SERVICE clauses; the sources are the seed documents and the known
  *   endpoints, so the engine selects sources itself.
  */
@@ -13,6 +13,12 @@ export const FORMS: Record<string, { query: string; reference: string }> = {
   service: { query: 'injected.sparql', reference: 'results.csv' },
   plain: { query: 'plain.sparql', reference: 'plain-results.csv' },
 };
+
+/**
+ * An instance's extra seeds, besides the documents of its query's IRIs: one IRI per line (such as the storage roots
+ * a generated workload starts from). FedShop's own workload has none.
+ */
+export const SEEDS_FILE = 'seeds.txt';
 
 /**
  * The context key of Comunica's link traversal that maps a source to the namespaces (URL prefixes) it
@@ -103,6 +109,11 @@ export async function writeQueryInstances(
         .map(m => m[1])
         .filter(iri => iri.startsWith(base))
         .map(iri => iri.split('#')[0])) ];
+      for (const seed of await readSeedsFile(Path.join(instanceDir, SEEDS_FILE))) {
+        if (!seeds.includes(seed)) {
+          seeds.push(seed);
+        }
+      }
       entries.push({
         name: template,
         id: dir.split('_')[1],
@@ -122,6 +133,18 @@ export async function writeQueryInstances(
   await fs.ensureDir(Path.join(generated, 'queries'));
   await fs.writeJson(Path.join(generated, 'queries', `${form}.json`), entries, { spaces: 1 });
   return await readQueryInstances(generated, form);
+}
+
+/**
+ * The IRIs of a seeds file (SEEDS_FILE), without empty lines and #-comments; none if it doesn't exist.
+ */
+export async function readSeedsFile(path: string): Promise<string[]> {
+  if (!await fs.pathExists(path)) {
+    return [];
+  }
+  return (await fs.readFile(path, 'utf8')).split('\n')
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'));
 }
 
 export async function readQueryInstances(generated: string, form: string): Promise<IQueryInstance[]> {

@@ -26,12 +26,34 @@ Which publishers run a query service is that file's `services` section. Known sh
 All on one Docker network, with the generated directory mounted at `/generated`:
 
 1. **Images.** Pulls `generatorImage` and `virtuosoImage` unless they are present.
-2. **Data and documents.** The generator runs `catalog`, `members`, `publish`, `fragment` and `load-scripts`.
+2. **Data and documents.** The generator runs `catalog`, `members`, `publish`, `fragment` and `load-scripts`. With `dataGenerationCommand`, that command replaces `catalog`, `members` and `publish` (see "Other data and workloads").
 3. **Query services.** Both Virtuoso containers start on new database volumes and load their graphs on first start, from the scripts of step 2 (`initdb.d`): the main container every publisher's graph and the discoverable publishers' services, the known container the known publishers' graphs and services.
-4. **Workload.** The generator runs `build-workload` (which also writes every instance's plain form) and `serving-plan` against the running containers, then they stop. Their databases stay in Docker volumes for `run`.
+4. **Workload.** The generator runs `build-workload` (which also writes every instance's plain form) and `serving-plan` against the running containers, then they stop. Their databases stay in Docker volumes for `run`. With `workloadGenerationCommand`, that command replaces `build-workload`, and the generator then waits for the load and checks it as `build-workload` does before it runs `serving-plan`.
 5. **Query sets.** `generated/queries/service.json` and `plain.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
 
-Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
+Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs, and the generation commands when they are set. `prepare` stops with an error when the commands it records differ from the experiment's, so a changed command never runs against data it didn't make. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
+
+## Other data and workloads
+
+Since 2026-12-01 (0.4.0), two optional parameters replace the generator's own data or workload with a shell command's, for example for synthetic micro-benchmarks. Without them, `prepare` runs exactly as before.
+
+| Parameter | Replaces | Has to write, in `$GENERATED/benchmark/` |
+|---|---|---|
+| `dataGenerationCommand` | `catalog`, `members`, `publish` | `publishers.json` and every publisher's graph file (`data/`, at its `file`), as `publish` writes them; `placements.nq` if any entity is placed in another publisher's documents |
+| `workloadGenerationCommand` | `build-workload` | `workload/q<NN>/instance_<i>/` with each form's query and reference answer (`injected.sparql` and `results.csv`, `plain.sparql` and `plain-results.csv`), and optionally `seeds.txt` |
+
+Both run on the host, in the experiment's directory, with `$GENERATED` set to the absolute path of the generated directory; their output goes to `generated/logs/data-generation.txt` and `workload-generation.txt`, and a non-zero exit stops `prepare`. The generator's other steps still run (`fragment`, `load-scripts`, `serving-plan`), so the data is served exactly as the benchmark's own. Each command can be used without the other: data of your own with the benchmark's workload selection, or queries of your own over the benchmark's data.
+
+- After the data command, `prepare` checks that `publishers.json` and every graph file it names exist (`load-scripts` skips a missing file, which would otherwise only show as an empty graph).
+- The workload command runs while Virtuoso loads, and can't query it: Virtuoso is only reachable on the experiment's Docker network. Compute reference answers from the data files.
+- `seeds.txt`: extra sources of an instance, one IRI per line (`#` starts a comment), added after the documents of the query's own IRIs, in both forms. The benchmark's own workload has none.
+
+For example, with a micro-benchmark generator, `microgen`, checked out next to the experiment:
+
+```json
+"dataGenerationCommand": "cd ../microgen-dir && python3 -m microgen data b2 --series join --sigma 0.01 --out \"$GENERATED\"",
+"workloadGenerationCommand": "cd ../microgen-dir && python3 -m microgen workload --out \"$GENERATED\""
+```
 
 Virtuoso's settings (`VIRTUOSO_ENV` in `lib/ExperimentFedShopDiscovery.ts`, the buffers and `virtuosoIriCacheSize`) are written into each database's `virtuoso.ini` when the database is created, so a change to them takes effect after `jbr prepare -f`. Since 2026-11-30 `IriCacheSize` is set (`virtuosoIriCacheSize`, default 10000000), and after loading (`prepare`) and before the queries (`run`) the experiment counts each container's IRIs and IRI prefixes and stops with an error naming the value to set when the caches cannot hold them all: Virtuoso splits each cache into 64 ways that evict separately, so the check asks that the fullest way, with the entries hashed at random, stays within its share. *Why:* by default Virtuoso caches NumberOfBuffers / 2 IRIs and a tenth of that in IRI prefixes, fewer than the benchmark has (every document is a prefix), and under concurrent queries evicting from these caches corrupts IRIs in answers: another IRI's prefix, or other memory, ends up in front of the local name, until Virtuoso restarts. Such an answer looks complete, so rows were lost without an error (q15 instance 0 lost half its rows in one run), and at larger pod sizes Virtuoso crashed. Seen with 7.2.13 and 7.2.17; with caches that never evict, a replay of 264,000 logged queries at 128 at a time gave no wrong answer in two rounds, where it did within the first round before.
 
@@ -47,7 +69,7 @@ The engine is the `hookSparqlEndpoint` hook, a SPARQL endpoint on the experiment
 
 | Form | Sources |
 |---|---|
-| `service` | the seed documents (the documents of the query's own IRIs); the `SERVICE` clauses name the known endpoints |
+| `service` | the seed documents (the documents of the query's own IRIs, and the instance's `seeds.txt` if it has one); the `SERVICE` clauses name the known endpoints |
 | `plain` | the seed documents and the known SPARQL endpoints |
 
 With `sourceNamespaces` (the default), the `plain` context also maps every endpoint to its publisher's storage (`@comunica/bus-rdf-resolve-hypermedia-links:sourceNamespaces`), so a link-traversal engine accesses a known publisher only through its endpoint and never fetches its documents. Engines that don't know the key ignore it.
@@ -89,6 +111,8 @@ Per execution:
 | `virtuosoImage` | `openlink/virtuoso-opensource-7@sha256:2c7453b3…` (7.2.13-alpine) | the Virtuoso image of both query service containers |
 | `fedshopConfig` | `experiments/bsbm/snakefile/config.yaml` | FedShop config inside the image |
 | `configOverrides` | `input/discovery-overrides.yaml` | the benchmark's parameters |
+| `dataGenerationCommand` | absent | a shell command that writes the data instead of `catalog`, `members` and `publish` (see "Other data and workloads") |
+| `workloadGenerationCommand` | absent | a shell command that writes the workload instead of `build-workload` (see "Other data and workloads") |
 | `queryForm` | `plain` | `service` or `plain` |
 | `sourceNamespaces` | true | map every endpoint among a query's sources to its publisher's storage (see "Engine") |
 | `queryInstances` | `[]` | the instances of every template to run, such as `[0]` for one query per template; empty runs all |
