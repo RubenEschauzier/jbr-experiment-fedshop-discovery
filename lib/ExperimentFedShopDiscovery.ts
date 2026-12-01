@@ -26,6 +26,11 @@ const GENERATED = '/generated';
 /** The generator's CLI inside its image. */
 const CLI = '/fedshop/.venv/bin/fedshop-discovery';
 /**
+ * Node's heap limit in the generator container, in MB. The fragmenter (rdf-dataset-fragmenter, in the fragment step)
+ * runs out of Node's default heap of about 4 GB at pod size x4 and with 4 times the pods. A limit, not a reservation.
+ */
+const GENERATOR_NODE_HEAP_MB = 16384;
+/**
  * Waits until both Virtuoso containers have loaded their graphs and checks them against publishers.json, as
  * build-workload does before it starts (the generator's store.start and store.check). Run in the generator image,
  * with the config and the overrides as arguments.
@@ -528,6 +533,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
       containerName: CONTAINERS.generator,
       imageName: this.generatorImage,
       cmdArgs: [ 'sh', '-c', script ],
+      env: [ `NODE_OPTIONS=--max-old-space-size=${GENERATOR_NODE_HEAP_MB}` ],
       hostConfig: { Binds: [ `${generated}:${GENERATED}` ], NetworkMode: network },
       logFilePath,
     });
