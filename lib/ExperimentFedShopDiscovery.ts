@@ -121,6 +121,40 @@ export function reservedPorts(loadScript: string): string | undefined {
 }
 
 /**
+ * The cores of a cpuset in Docker's syntax (e.g. "0-1,4" is 0, 1 and 4); throws on anything else.
+ */
+export function parseCpuset(cpuset: string): number[] {
+  const cores: number[] = [];
+  for (const part of cpuset.split(',')) {
+    const match = /^(\d+)(?:-(\d+))?$/u.exec(part.trim());
+    if (!match || (match[2] !== undefined && Number(match[2]) < Number(match[1]))) {
+      throw new Error(`Invalid cpuset '${cpuset}': give cores and ranges such as "0-1" or "0,2"`);
+    }
+    for (let core = Number(match[1]); core <= Number(match[2] ?? match[1]); core++) {
+      cores.push(core);
+    }
+  }
+  return cores;
+}
+
+/**
+ * Fails when two of the given cpusets share a core: the budgets are only budgets when no other component
+ * runs on them.
+ */
+export function checkCpusetsDisjoint(cpusets: Record<string, string | undefined>): void {
+  const owner = new Map<number, string>();
+  for (const [ name, cpuset ] of Object.entries(cpusets)) {
+    for (const core of cpuset ? parseCpuset(cpuset) : []) {
+      const other = owner.get(core);
+      if (other) {
+        throw new Error(`${name} and ${other} share core ${core}; give each its own cores`);
+      }
+      owner.set(core, name);
+    }
+  }
+}
+
+/**
  * An experiment instance for the discovery-based FedShop benchmark.
  *
  * prepare generates the benchmark with the generator image, in three phases on one Docker
@@ -149,6 +183,9 @@ export class ExperimentFedShopDiscovery implements Experiment {
   public readonly virtuosoResourcesMain: DockerResourceConstraints | undefined;
   public readonly virtuosoResourcesKnown: DockerResourceConstraints | undefined;
   public readonly cssResources: DockerResourceConstraints | undefined;
+  public readonly cpusDiscovered: string | undefined;
+  public readonly cpusKnown: string | undefined;
+  public readonly cpusOther: string | undefined;
   public readonly readinessTimeout: number;
   public readonly queryRunnerReplication: number;
   public readonly queryRunnerWarmupRounds: number;
@@ -183,6 +220,14 @@ export class ExperimentFedShopDiscovery implements Experiment {
     this.virtuosoResourcesMain = options.virtuosoResourcesMain;
     this.virtuosoResourcesKnown = options.virtuosoResourcesKnown;
     this.cssResources = options.cssResources;
+    this.cpusDiscovered = options.cpusDiscovered || undefined;
+    this.cpusKnown = options.cpusKnown || undefined;
+    this.cpusOther = options.cpusOther || undefined;
+    checkCpusetsDisjoint({
+      cpusDiscovered: this.cpusDiscovered,
+      cpusKnown: this.cpusKnown,
+      cpusOther: this.cpusOther,
+    });
     this.readinessTimeout = options.readinessTimeout;
     this.queryRunnerReplication = options.queryRunnerReplication;
     this.queryRunnerWarmupRounds = options.queryRunnerWarmupRounds;
@@ -232,6 +277,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
       // The engine starts before the proxy, so the proxy can measure it
       const endpoint = await this.hookSparqlEndpoint.start(context, { docker: { network } });
       handlers.unshift(endpoint);
+      await this.pinEngine(context, endpoint);
 
       const proxy = await this.startProxy(context, network, serving,
         { css, main: virtuoso[0], known: virtuoso[1], engine: endpoint });
@@ -556,10 +602,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
     const benchmark = Path.join(context.experimentPaths.generated, 'benchmark');
     const handlers: DockerContainerHandler[] = [];
     const containers = [
-      [ 'main', this.virtuosoBuffersMain, this.virtuosoResourcesMain ],
-      [ 'known', this.virtuosoBuffersKnown, this.virtuosoResourcesKnown ],
+      [ 'main', this.virtuosoBuffersMain, this.virtuosoResourcesMain, this.cpusDiscovered ],
+      [ 'known', this.virtuosoBuffersKnown, this.virtuosoResourcesKnown, this.cpusKnown ],
     ] as const;
-    for (const [ which, buffers, resources ] of containers) {
+    for (const [ which, buffers, resources, cpus ] of containers) {
       const loadScript = Path.join(benchmark, 'virtuoso', which, 'load.sql');
       const reserved = reservedPorts(await fs.readFile(loadScript, 'utf8'));
       await context.docker.containerCreator.remove(CONTAINERS[which]);
@@ -584,6 +630,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
           ],
           NetworkMode: network,
           ...reserved ? { Sysctls: { 'net.ipv4.ip_local_reserved_ports': reserved }} : {},
+          ...!withLoad && cpus ? { CpusetCpus: cpus } : {},
         },
         resourceConstraints: withLoad ? undefined : resources,
         logFilePath: withLoad ?
@@ -609,6 +656,8 @@ export class ExperimentFedShopDiscovery implements Experiment {
       hostConfig: {
         Binds: [ `${Path.join(context.experimentPaths.generated, 'benchmark', 'web')}:${serving.web_dir}:ro` ],
         NetworkMode: network,
+        // On the main Virtuoso container's cores: the discovered publishers' documents and services share a budget
+        ...this.cpusDiscovered ? { CpusetCpus: this.cpusDiscovered } : {},
       },
       resourceConstraints: this.cssResources,
       logFilePath: Path.join(context.experimentPaths.output, 'logs', 'css.txt'),
@@ -649,10 +698,32 @@ export class ExperimentFedShopDiscovery implements Experiment {
         ],
         PortBindings: { [`${CONTROL_PORT}/tcp`]: [{ HostPort: `${this.proxyControlPort}` }]},
         NetworkMode: network,
+        ...this.cpusOther ? { CpusetCpus: this.cpusOther } : {},
       },
       logFilePath: Path.join(context.experimentPaths.output, 'logs', 'proxy.txt'),
       statsFilePath: Path.join(context.experimentPaths.output, 'stats-proxy.csv'),
     });
+  }
+
+  /**
+   * Keeps the engine on cpusOther, off the servers' cores. Its hook starts its container, so it is pinned once
+   * it runs; its own CPU limit (the hook's resource constraints) still applies within these cores.
+   */
+  private async pinEngine(context: ITaskContext, handler: ProcessHandler): Promise<void> {
+    if (!this.cpusOther) {
+      return;
+    }
+    const container = (<Partial<DockerContainerHandler>> handler).container;
+    if (!container) {
+      throw new Error('cpusOther is set, but the engine hook does not run in a Docker container, so it can\'t be pinned');
+    }
+    await container.update({ CpusetCpus: this.cpusOther });
+    const pinned = (await container.inspect()).HostConfig.CpusetCpus;
+    if (pinned !== this.cpusOther) {
+      throw new Error(`The engine container runs on cores '${pinned}', not on cpusOther '${this.cpusOther}'`);
+    }
+    context.logger.info(`Cores: discovered services and Solid server ${this.cpusDiscovered ?? 'any'}, ` +
+      `known services ${this.cpusKnown ?? 'any'}, engine and proxy ${this.cpusOther}`);
   }
 
   /**
@@ -926,6 +997,19 @@ export interface IExperimentFedShopDiscoveryArgs {
    * CPU and memory limits of the Solid server; absent is unlimited.
    */
   cssResources?: DockerResourceConstraints;
+  /**
+   * Cores (Docker's cpuset syntax, e.g. "0-1") that the main Virtuoso container (the discovered services) and the
+   * Solid server share while serving: one budget for everything the discovered publishers serve. Absent is any core.
+   */
+  cpusDiscovered?: string;
+  /**
+   * Cores of the known Virtuoso container (the known services) while serving. Absent is any core.
+   */
+  cpusKnown?: string;
+  /**
+   * Cores of the engine and the proxy, so they never run on the servers' cores. Absent is any core.
+   */
+  cpusOther?: string;
   /**
    * Seconds to wait for the servers to answer before running queries.
    */
