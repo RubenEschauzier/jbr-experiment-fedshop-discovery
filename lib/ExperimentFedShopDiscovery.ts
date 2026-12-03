@@ -270,6 +270,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
 
     const closeProcess = secureProcessHandler(new ProcessHandlerComposite(handlers), context);
     try {
+      // Every run starts from the database as it was loaded, so that no run inherits another's changes
+      for (const which of [ 'main', 'known' ]) {
+        await this.restoreDatabase(context, which);
+      }
       const virtuoso = await this.startVirtuoso(context, network, false);
       const css = await this.startCss(context, network, serving);
       handlers.unshift(css, ...virtuoso);
@@ -353,9 +357,11 @@ export class ExperimentFedShopDiscovery implements Experiment {
       }
       await context.docker.networkCreator.remove(this.networkName(context));
       for (const which of [ 'main', 'known' ]) {
-        await this.dockerode.getVolume(this.volumeName(context, which)).remove().catch(() => {
-          // The volume does not exist
-        });
+        for (const volume of [ this.volumeName(context, which), this.pristineVolumeName(context, which) ]) {
+          await this.dockerode.getVolume(volume).remove().catch(() => {
+            // The volume does not exist
+          });
+        }
       }
     }
   }
@@ -428,9 +434,11 @@ export class ExperimentFedShopDiscovery implements Experiment {
 
       context.logger.info('Loading both Virtuoso containers');
       for (const which of [ 'main', 'known' ]) {
-        await this.dockerode.getVolume(this.volumeName(context, which)).remove().catch(() => {
-          // No database from an earlier generation
-        });
+        for (const volume of [ this.volumeName(context, which), this.pristineVolumeName(context, which) ]) {
+          await this.dockerode.getVolume(volume).remove().catch(() => {
+            // No database from an earlier generation
+          });
+        }
       }
       const virtuoso = await this.startVirtuoso(context, network, true);
       try {
@@ -451,6 +459,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
         }
         // The databases are loaded now (the workload step waits for them)
         await this.checkIriCaches(context);
+        await this.finishIndexing(context);
       } finally {
         for (const handler of virtuoso) {
           await handler.container.stop({ t: 120 }).catch(() => {
@@ -458,6 +467,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
           });
           await handler.close();
         }
+      }
+      // The loaded, fully indexed and checkpointed databases: every run starts from a copy of these
+      for (const which of [ 'main', 'known' ]) {
+        await this.copyVolume(this.volumeName(context, which), this.pristineVolumeName(context, which));
       }
     } finally {
       await networkHandler.close();
@@ -857,6 +870,66 @@ export class ExperimentFedShopDiscovery implements Experiment {
     return Buffer.concat(chunks).toString('utf8');
   }
 
+  // ----- the database of every run -----
+
+  /**
+   * Virtuoso indexes the literals of a loaded database in the background: its scheduler runs
+   * VT_INC_INDEX_DB_DBA_RDF_OBJ every minute, and the first run after a load spends about two minutes of CPU on the
+   * whole backlog (found 2026-12-03: a 138 MB transaction log in the first run, which the next start had to roll
+   * forward before it accepted connections). Done here, once, the loaded database is complete: no run pays for it
+   * during its measurements or leaves it behind in the log. The databases never checkpoint on their own
+   * (CheckpointInterval 0), so this checkpoints.
+   */
+  private async finishIndexing(context: ITaskContext): Promise<void> {
+    for (const which of [ 'main', 'known' ] as const) {
+      context.logger.info(`Finishing the background text indexing of the ${which} database`);
+      const output = await this.execIn(CONTAINERS[which], [
+        'isql', '1111', 'dba', 'dba', 'exec=DB.DBA.VT_INC_INDEX_DB_DBA_RDF_OBJ(); checkpoint;',
+      ]);
+      if (/\*\*\* Error/u.test(output)) {
+        throw new Error(`Could not finish the text indexing of ${CONTAINERS[which]}: ${output}`);
+      }
+    }
+  }
+
+  /**
+   * The serving database of a run: a fresh copy of the pristine one made when loading, so that no run starts from
+   * what another run changed (the free-text index, the transaction log, anything a query wrote).
+   */
+  private async restoreDatabase(context: ITaskContext, which: string): Promise<void> {
+    const pristine = this.pristineVolumeName(context, which);
+    if (!await this.dockerode.getVolume(pristine).inspect().then(() => true, () => false)) {
+      throw new Error(`The pristine ${which} database (volume ${pristine}) does not exist: this data was prepared by an ` +
+        'older version of the package, so prepare it again (jbr prepare -f)');
+    }
+    context.logger.info(`Restoring the ${which} database from its pristine copy`);
+    await this.copyVolume(pristine, this.volumeName(context, which));
+  }
+
+  /** Replaces the contents of the volume `to` (created if needed) by those of the volume `from`. */
+  private async copyVolume(from: string, to: string): Promise<void> {
+    await this.dockerode.getVolume(to).remove().catch(() => {
+      // The volume does not exist
+    });
+    await this.dockerode.createVolume({ Name: to });
+    const container = await this.dockerode.createContainer({
+      Image: this.virtuosoImage,
+      Entrypoint: [ 'cp', '-a', '/from/.', '/to/' ],
+      HostConfig: { Binds: [ `${from}:/from:ro`, `${to}:/to` ]},
+    });
+    try {
+      await container.start();
+      const { StatusCode: status } = await container.wait();
+      if (status !== 0) {
+        throw new Error(`Copying volume ${from} to ${to} failed with exit code ${status}`);
+      }
+    } finally {
+      await container.remove({ force: true }).catch(() => {
+        // Already removed
+      });
+    }
+  }
+
   // ----- names -----
 
   private networkName(context: ITaskContext): string {
@@ -869,6 +942,11 @@ export class ExperimentFedShopDiscovery implements Experiment {
   private volumeName(context: ITaskContext, which: string): string {
     const hash = createHash('sha1').update(Path.resolve(context.experimentPaths.generated)).digest('hex').slice(0, 10);
     return `fedshop-discovery-${hash}-${which}`;
+  }
+
+  /** The database as loaded, which every run starts from a copy of. */
+  private pristineVolumeName(context: ITaskContext, which: string): string {
+    return `${this.volumeName(context, which)}-pristine`;
   }
 
   private markerPath(context: ITaskContext): string {
