@@ -29,7 +29,7 @@ All on one Docker network, with the generated directory mounted at `/generated`:
 2. **Data and documents.** The generator runs `catalog`, `members`, `publish`, `fragment` and `load-scripts`. With `dataGenerationCommand`, that command replaces `catalog`, `members` and `publish` (see "Other data and workloads"). Since 2026-12-01 (0.5.1) the generator container runs with Node's heap limit at 16 GB (`GENERATOR_NODE_HEAP_MB` in `lib/ExperimentFedShopDiscovery.ts`). *Why:* at pod size x4, and with 4 times the pods, the fragmenter (rdf-dataset-fragmenter, in `fragment`) ran out of Node's default heap of about 4 GB and generation failed. It is a limit, not a reservation, so smaller benchmarks use no more memory than before.
 3. **Query services.** Both Virtuoso containers start on new database volumes and load their graphs on first start, from the scripts of step 2 (`initdb.d`): the main container every publisher's graph and the discoverable publishers' services, the known container the known publishers' graphs and services.
 4. **Workload.** The generator runs `build-workload` (which also writes every instance's plain form) and `serving-plan` against the running containers, then they stop. Their databases stay in Docker volumes for `run`. With `workloadGenerationCommand`, that command replaces `build-workload`, and the generator then waits for the load and checks it as `build-workload` does before it runs `serving-plan`.
-5. **Query sets.** `generated/queries/service.json`, `plain.json` and `federation.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
+5. **Query sets.** `generated/queries/service.json`, `plain.json` and `federation.json`, and with `reachedPublishers` also `federation-reached.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
 
 Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs, and the generation commands when they are set. `prepare` stops with an error when the commands it records differ from the experiment's, so a changed command never runs against data it didn't make. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
 
@@ -76,12 +76,30 @@ The engine is the `hookSparqlEndpoint` hook, a SPARQL endpoint on the experiment
 | `service` | the seed documents (the documents of the query's own IRIs, and the instance's `seeds.txt` if it has one); the `SERVICE` clauses name the known endpoints |
 | `plain` | the seed documents and the known SPARQL endpoints |
 | `federation` | every publisher's SPARQL endpoint, known or not, and no documents (since 0.5.0) |
+| `federation-reached` | only the SPARQL endpoints of the publishers `reachedPublishers` lists for the instance, and no documents (since 0.7.0) |
 
 The `federation` form is for federation engines such as FedX, which expect the federation up front and do not
 traverse: it runs the plain query, scored against the plain reference. Publishers without an endpoint (in FedShop the
 taxonomy and the reviewers, and every publisher a services share leaves out) are out of its reach, so its answers can
 be incomplete; compare its times with other forms only on the queries it answers completely (`complete`, `recall` in
 `query-executions.csv`). The proxy counts the same publishers as known as in the plain form.
+
+The `federation-reached` form (since 2026-12-07, 0.7.0) is the same, but its sources are only the endpoints of the
+publishers that the file `reachedPublishers` lists for the instance, for example the endpoints that link traversal
+sent SPARQL requests to for that instance. *Why:* a federation engine given exactly the endpoints it needs, for free,
+is its best case; with every endpoint (`federation`) FedX mostly ran out of memory or time. The file, relative to the
+experiment's directory:
+
+```json
+{ "from": "<where the list came from, such as a run and a combination>",
+  "instances": { "q01#0": { "query": "<SHA-256 of the instance's plain.sparql, hex>",
+                            "publishers": [ "producer12", "vendor3" ] } } }
+```
+
+Publishers are named as in `publishers.json`, and their endpoints are looked up there. `prepare` writes the form only
+when `reachedPublishers` is set, and stops with an error when an instance has no entry, when the hash differs from the
+generated query (the benchmark was generated again, differently), or when a publisher is unknown or has no endpoint.
+Choosing `queryForm: federation-reached` without `reachedPublishers` fails at once.
 
 With `sourceNamespaces` (the default), the `plain` context also maps every endpoint to its publisher's storage (`@comunica/bus-rdf-resolve-hypermedia-links:sourceNamespaces`), so a link-traversal engine accesses a known publisher only through its endpoint and never fetches its documents. Engines that don't know the key ignore it.
 
@@ -124,7 +142,8 @@ Per execution:
 | `configOverrides` | `input/discovery-overrides.yaml` | the benchmark's parameters |
 | `dataGenerationCommand` | absent | a shell command that writes the data instead of `catalog`, `members` and `publish` (see "Other data and workloads") |
 | `workloadGenerationCommand` | absent | a shell command that writes the workload instead of `build-workload` (see "Other data and workloads") |
-| `queryForm` | `plain` | `service`, `plain` or `federation` (see "Engine") |
+| `queryForm` | `plain` | `service`, `plain`, `federation` or `federation-reached` (see "Engine") |
+| `reachedPublishers` | absent | the file of publishers per instance for the `federation-reached` form, relative to the experiment's directory (see "Engine") |
 | `sourceNamespaces` | true | map every endpoint among a query's sources to its publisher's storage (see "Engine") |
 | `queryInstances` | `[]` | the instances of every template to run, such as `[0]` for one query per template; empty runs all |
 | `endpointUrl` | `http://localhost:3001/sparql` | the engine's endpoint, from the host |

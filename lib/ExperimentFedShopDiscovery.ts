@@ -18,8 +18,8 @@ import { ResultSerializerCsv } from 'sparql-benchmark-runner';
 import type { IMeasurement } from './FedShopDiscoveryRunner';
 import { FedShopDiscoveryRunner } from './FedShopDiscoveryRunner';
 import { writeRawResults } from './RawResults';
-import type { IQueryInstance, IReference } from './Workload';
-import { FORMS, readQueryInstances, readReference, writeQueryInstances } from './Workload';
+import type { IQueryInstance, IReachedPublishers, IReference } from './Workload';
+import { FORMS, FORMS_WITH_REACHED, readQueryInstances, readReference, writeQueryInstances } from './Workload';
 
 /** Where the generated directory is mounted in the generator, Solid server and proxy containers. */
 const GENERATED = '/generated';
@@ -172,6 +172,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
   public readonly workloadGenerationCommand: string | undefined;
   public readonly queryForm: string;
   public readonly sourceNamespaces: boolean;
+  public readonly reachedPublishers: string | undefined;
   public readonly queryInstances: number[];
   public readonly endpointUrl: string;
   public readonly proxyControlPort: number;
@@ -209,6 +210,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
     this.workloadGenerationCommand = options.workloadGenerationCommand || undefined;
     this.queryForm = options.queryForm;
     this.sourceNamespaces = options.sourceNamespaces ?? true;
+    this.reachedPublishers = options.reachedPublishers || undefined;
     this.queryInstances = options.queryInstances ?? [];
     this.endpointUrl = options.endpointUrl;
     this.proxyControlPort = options.proxyControlPort;
@@ -239,6 +241,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
     if (!(this.queryForm in FORMS)) {
       throw new Error(`queryForm must be one of ${Object.keys(FORMS).join(', ')}, not '${this.queryForm}'`);
     }
+    if (FORMS_WITH_REACHED.has(this.queryForm) && !this.reachedPublishers) {
+      throw new Error(`queryForm '${this.queryForm}' needs reachedPublishers: the file that lists, per instance, ` +
+        'the publishers whose endpoints are its sources');
+    }
   }
 
   public async prepare(context: ITaskContext, forceOverwriteGenerated: boolean): Promise<void> {
@@ -251,8 +257,14 @@ export class ExperimentFedShopDiscovery implements Experiment {
       await this.checkGeneratedBy(context);
       context.logger.info(`Benchmark already generated in ${generated}`);
     }
+    const reached: IReachedPublishers | undefined = this.reachedPublishers ?
+      await fs.readJson(Path.resolve(context.cwd, this.reachedPublishers)) :
+      undefined;
     for (const form of Object.keys(FORMS)) {
-      await writeQueryInstances(generated, form, this.sourceNamespaces);
+      if (FORMS_WITH_REACHED.has(form) && !reached) {
+        continue;
+      }
+      await writeQueryInstances(generated, form, this.sourceNamespaces, reached);
     }
   }
 
@@ -1013,8 +1025,9 @@ export interface IExperimentFedShopDiscoveryArgs {
   workloadGenerationCommand?: string;
   /**
    * Which form of the queries to run: 'service' (SERVICE clauses name the known endpoints), 'plain' (no SERVICE
-   * clauses; the known endpoints are given as sources) or 'federation' (the plain query with every endpoint as its
-   * sources and no documents, for federation engines such as FedX).
+   * clauses; the known endpoints are given as sources), 'federation' (the plain query with every endpoint as its
+   * sources and no documents, for federation engines such as FedX) or 'federation-reached' (as federation, with only
+   * the endpoints of the publishers reachedPublishers lists for the instance).
    */
   queryForm: string;
   /**
@@ -1024,6 +1037,14 @@ export interface IExperimentFedShopDiscoveryArgs {
    * @default {true}
    */
   sourceNamespaces?: boolean;
+  /**
+   * A JSON file, relative to the experiment's directory, that lists per instance the publishers whose endpoints are
+   * its sources in the federation-reached form: {"from": "<where the list came from>", "instances": {"q01#0":
+   * {"query": "<SHA-256 of plain.sparql>", "publishers": ["<name in publishers.json>", ...]}}}. Absent: prepare does
+   * not write that form, and it cannot be run. prepare fails when an instance has no entry, its hash differs, or a
+   * publisher is unknown or has no endpoint.
+   */
+  reachedPublishers?: string;
   /**
    * The instances of every template to run, by number (for example [0] for one query per template);
    * empty or absent runs all.

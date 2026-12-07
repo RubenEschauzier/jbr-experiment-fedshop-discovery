@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as Path from 'node:path';
 import { parse } from 'csv-parse/sync';
 import * as fs from 'fs-extra';
@@ -11,12 +12,43 @@ import * as fs from 'fs-extra';
  * - federation (plain.sparql): the plain query, with every publisher's endpoint as its sources (known or not) and no
  *   documents: the federation is given up front, as a federation engine such as FedX expects. Data of publishers
  *   without an endpoint is out of its reach, so its answers can be incomplete.
+ * - federation-reached (plain.sparql): as federation, but the sources are only the endpoints of the publishers a
+ *   reached-publishers list (IReachedPublishers) names for the instance, such as those link traversal reached for it:
+ *   a federation engine given exactly the endpoints it needs, its best case. Written only when such a list is given.
  */
 export const FORMS: Record<string, { query: string; reference: string }> = {
   service: { query: 'injected.sparql', reference: 'results.csv' },
   plain: { query: 'plain.sparql', reference: 'plain-results.csv' },
   federation: { query: 'plain.sparql', reference: 'plain-results.csv' },
+  'federation-reached': { query: 'plain.sparql', reference: 'plain-results.csv' },
 };
+
+/**
+ * The forms that need a reached-publishers list (IReachedPublishers).
+ */
+export const FORMS_WITH_REACHED = new Set([ 'federation-reached' ]);
+
+/**
+ * The publishers whose endpoints are the sources of each instance in the federation-reached form.
+ */
+export interface IReachedPublishers {
+  /** Where the list came from, such as the run and the combination. */
+  from: string;
+  /** Per instance, keyed <template>#<instance> (such as q01#0). */
+  instances: Record<string, {
+    /** The SHA-256 (hex) of the instance's plain.sparql the list was made for. */
+    query: string;
+    /** Publisher names, as publishers.json names them. */
+    publishers: string[];
+  }>;
+}
+
+/**
+ * The SHA-256 of a query text, in hex, as IReachedPublishers records it.
+ */
+export function queryHash(query: string): string {
+  return createHash('sha256').update(query).digest('hex');
+}
 
 /**
  * An instance's extra seeds, besides the documents of its query's IRIs: one IRI per line (such as the storage roots
@@ -79,12 +111,19 @@ interface IPublisher {
  * With sourceNamespaces, the context of every query maps each SPARQL endpoint among its sources to its
  * publisher's storage (SOURCE_NAMESPACES), so the engine accesses that publisher only through its
  * endpoint and never traverses its documents.
+ *
+ * The federation-reached form needs reached: it fails when an instance has no entry, when an entry was made for
+ * another query text (its hash differs), or when it names a publisher that is unknown or has no endpoint.
  */
 export async function writeQueryInstances(
   generated: string,
   form: string,
   sourceNamespaces: boolean,
+  reached?: IReachedPublishers,
 ): Promise<IQueryInstance[]> {
+  if (FORMS_WITH_REACHED.has(form) && !reached) {
+    throw new Error(`The ${form} form needs a reached-publishers list (the reachedPublishers option)`);
+  }
   const files = FORMS[form];
   const benchmark = Path.join(generated, 'benchmark');
   const serving = await fs.readJson(Path.join(benchmark, 'serving.json'));
@@ -121,18 +160,25 @@ export async function writeQueryInstances(
           seeds.push(seed);
         }
       }
+      const id = dir.split('_')[1];
+      let context: Record<string, any>;
+      if (form === 'federation') {
+        context = { sources: allEndpoints, lenient: true };
+      } else if (form === 'federation-reached') {
+        context = { sources: reachedEndpoints(reached!, `${template}#${id}`, query, publishers), lenient: true };
+      } else {
+        context = {
+          sources: [ ...seeds, ...form === 'plain' ? knownEndpoints : [] ],
+          lenient: true,
+          ...sourceNamespaces && form === 'plain' ? { [SOURCE_NAMESPACES]: namespaces } : {},
+        };
+      }
       entries.push({
         name: template,
-        id: dir.split('_')[1],
+        id,
         queryFile: Path.relative(generated, Path.join(instanceDir, files.query)),
-        context: form === 'federation' ?
-            { sources: allEndpoints, lenient: true } :
-            {
-              sources: [ ...seeds, ...form === 'plain' ? knownEndpoints : [] ],
-              lenient: true,
-              ...sourceNamespaces && form === 'plain' ? { [SOURCE_NAMESPACES]: namespaces } : {},
-            },
-        // The proxy counts the same publishers as known in the plain and the federation form, so that their known
+        context,
+        // The proxy counts the same publishers as known in the plain and the federation forms, so that their known
         // and discovered requests compare
         known: [ ...new Set((form === 'service' ? services : knownEndpoints.map(e => e.value))
           .map(e => byEndpoint.get(e))
@@ -144,6 +190,37 @@ export async function writeQueryInstances(
   await fs.ensureDir(Path.join(generated, 'queries'));
   await fs.writeJson(Path.join(generated, 'queries', `${form}.json`), entries, { spaces: 1 });
   return await readQueryInstances(generated, form);
+}
+
+/**
+ * The SPARQL endpoints of the publishers a reached-publishers list names for one instance, in the list's order.
+ * Fails when the instance has no entry, when the entry's query hash is not that of the given query, or when a
+ * publisher is unknown or has no endpoint.
+ */
+export function reachedEndpoints(
+  reached: IReachedPublishers,
+  key: string,
+  query: string,
+  publishers: Record<string, IPublisher>,
+): { type: string; value: string }[] {
+  const entry = reached.instances[key];
+  if (!entry) {
+    throw new Error(`The reached-publishers list (from ${reached.from}) has no entry for ${key}`);
+  }
+  if (entry.query !== queryHash(query)) {
+    throw new Error(`The reached-publishers list (from ${reached.from}) was made for another query of ${key} ` +
+      `than generated/ holds (its SHA-256 differs): was the benchmark generated again?`);
+  }
+  return [ ...new Set(entry.publishers) ].map(name => {
+    const publisher = publishers[name];
+    if (!publisher) {
+      throw new Error(`The reached-publishers list names an unknown publisher for ${key}: ${name}`);
+    }
+    if (!publisher.endpoint) {
+      throw new Error(`The reached-publishers list names a publisher without an endpoint for ${key}: ${name}`);
+    }
+    return { type: 'sparql', value: publisher.endpoint };
+  });
 }
 
 /**
