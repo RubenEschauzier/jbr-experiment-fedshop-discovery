@@ -101,6 +101,32 @@ when `reachedPublishers` is set, and stops with an error when an instance has no
 generated query (the benchmark was generated again, differently), or when a publisher is unknown or has no endpoint.
 Choosing `queryForm: federation-reached` without `reachedPublishers` fails at once.
 
+#### Making the list from an earlier run
+
+The `federation-reached` form depends on an earlier run: a link-traversal engine has to run the same benchmark first,
+and the list is taken from what that run did. The package ships the extractor as a command
+(`fedshop-discovery-reached-publishers`, Python 3, no other dependencies):
+
+1. Run a traversal combination (form `plain`) to the end. Its `output/proxy-stats.jsonl` records, per execution, the
+   SPARQL requests to every publisher.
+2. Make the list from that run and the `generated/` directory it ran on:
+
+   ```bash
+   npx fedshop-discovery-reached-publishers \
+     combinations/combination_1/output/proxy-stats.jsonl generated input/reached-publishers.json \
+     --from "fedshop-full 2026-12-04, combination 1 (pattern-only)"
+   ```
+
+   A publisher is listed for an instance when the run sent its endpoint at least one SPARQL request (warmups
+   skipped). The command writes nothing and stops with an error when an instance's publishers differ between
+   repetitions (the run is then not a fixed reference), when the run lacks an instance of `generated/`, or when a
+   publisher is unknown or has no endpoint. It prints how many publishers each template got. `--from` is stored in
+   the file, so the list says which run it came from.
+3. Set `reachedPublishers` to that file and prepare without `-f`, so `generated/` is not made again. If it is
+   generated again differently, the query hashes no longer match and `prepare` refuses the list.
+
+Keep the list with the experiment (commit it): it is an input of every later run of the form, like the queries.
+
 With `sourceNamespaces` (the default), the `plain` context also maps every endpoint to its publisher's storage (`@comunica/bus-rdf-resolve-hypermedia-links:sourceNamespaces`), so a link-traversal engine accesses a known publisher only through its endpoint and never fetches its documents. Engines that don't know the key ignore it.
 
 For Comunica, use a link-traversal build and set it up as SolidBench's jbr experiment does:

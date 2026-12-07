@@ -38,6 +38,7 @@
     "typescript": "^5.4.0"
   },
   "bin": {
-    "fedshop-discovery-init": "bin/fedshop-discovery-init.js"
+    "fedshop-discovery-init": "bin/fedshop-discovery-init.js",
+    "fedshop-discovery-reached-publishers": "bin/fedshop-discovery-reached-publishers.py"
   }
 }
