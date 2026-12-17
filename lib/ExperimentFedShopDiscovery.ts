@@ -19,7 +19,15 @@ import type { IMeasurement } from './FedShopDiscoveryRunner';
 import { FedShopDiscoveryRunner } from './FedShopDiscoveryRunner';
 import { writeRawResults } from './RawResults';
 import type { IQueryInstance, IReachedPublishers, IReference } from './Workload';
-import { FORMS, FORMS_WITH_REACHED, readQueryInstances, readReference, writeQueryInstances } from './Workload';
+import {
+  FORMS,
+  FORMS_WITH_DOCUMENTS,
+  FORMS_WITH_REACHED,
+  hasReachedDocuments,
+  readQueryInstances,
+  readReference,
+  writeQueryInstances,
+} from './Workload';
 
 /** Where the generated directory is mounted in the generator, Solid server and proxy containers. */
 const GENERATED = '/generated';
@@ -260,8 +268,14 @@ export class ExperimentFedShopDiscovery implements Experiment {
     const reached: IReachedPublishers | undefined = this.reachedPublishers ?
       await fs.readJson(Path.resolve(context.cwd, this.reachedPublishers)) :
       undefined;
+    const documents = reached ? hasReachedDocuments(reached) : false;
     for (const form of Object.keys(FORMS)) {
-      if (FORMS_WITH_REACHED.has(form) && !reached) {
+      if ((FORMS_WITH_REACHED.has(form) && !reached) || (FORMS_WITH_DOCUMENTS.has(form) && !documents)) {
+        if (form === this.queryForm) {
+          throw new Error(`queryForm '${form}' needs a reachedPublishers list ${FORMS_WITH_DOCUMENTS.has(form) ?
+            'with documents (fedshop-discovery-reached-publishers --requests)' :
+            ''}`.trim());
+        }
         continue;
       }
       await writeQueryInstances(generated, form, this.sourceNamespaces, reached);
@@ -1026,8 +1040,9 @@ export interface IExperimentFedShopDiscoveryArgs {
   /**
    * Which form of the queries to run: 'service' (SERVICE clauses name the known endpoints), 'plain' (no SERVICE
    * clauses; the known endpoints are given as sources), 'federation' (the plain query with every endpoint as its
-   * sources and no documents, for federation engines such as FedX) or 'federation-reached' (as federation, with only
-   * the endpoints of the publishers reachedPublishers lists for the instance).
+   * sources and no documents, for federation engines such as FedX), 'federation-reached' (as federation, with only
+   * the endpoints of the publishers reachedPublishers lists for the instance) or 'federation-reached-documents' (as
+   * federation-reached, plus the documents that list names for the instance).
    */
   queryForm: string;
   /**
@@ -1040,9 +1055,11 @@ export interface IExperimentFedShopDiscoveryArgs {
   /**
    * A JSON file, relative to the experiment's directory, that lists per instance the publishers whose endpoints are
    * its sources in the federation-reached form: {"from": "<where the list came from>", "instances": {"q01#0":
-   * {"query": "<SHA-256 of plain.sparql>", "publishers": ["<name in publishers.json>", ...]}}}. Absent: prepare does
-   * not write that form, and it cannot be run. prepare fails when an instance has no entry, its hash differs, or a
-   * publisher is unknown or has no endpoint.
+   * {"query": "<SHA-256 of plain.sparql>", "publishers": ["<name in publishers.json>", ...], "documents": ["<URL>",
+   * ...]}}}; documents (optional) are the extra sources of the federation-reached-documents form, documents of
+   * publishers without an endpoint. Absent: prepare does not write those forms, and they cannot be run; a list
+   * without documents leaves out the federation-reached-documents form. prepare fails when an instance has no entry,
+   * its hash differs, a publisher is unknown or has no endpoint, or a document is not of a publisher without one.
    */
   reachedPublishers?: string;
   /**

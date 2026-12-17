@@ -29,7 +29,7 @@ All on one Docker network, with the generated directory mounted at `/generated`:
 2. **Data and documents.** The generator runs `catalog`, `members`, `publish`, `fragment` and `load-scripts`. With `dataGenerationCommand`, that command replaces `catalog`, `members` and `publish` (see "Other data and workloads"). Since 2026-12-01 (0.5.1) the generator container runs with Node's heap limit at 16 GB (`GENERATOR_NODE_HEAP_MB` in `lib/ExperimentFedShopDiscovery.ts`). *Why:* at pod size x4, and with 4 times the pods, the fragmenter (rdf-dataset-fragmenter, in `fragment`) ran out of Node's default heap of about 4 GB and generation failed. It is a limit, not a reservation, so smaller benchmarks use no more memory than before.
 3. **Query services.** Both Virtuoso containers start on new database volumes and load their graphs on first start, from the scripts of step 2 (`initdb.d`): the main container every publisher's graph and the discoverable publishers' services, the known container the known publishers' graphs and services.
 4. **Workload.** The generator runs `build-workload` (which also writes every instance's plain form) and `serving-plan` against the running containers, then they stop. Their databases stay in Docker volumes for `run`. With `workloadGenerationCommand`, that command replaces `build-workload`, and the generator then waits for the load and checks it as `build-workload` does before it runs `serving-plan`.
-5. **Query sets.** `generated/queries/service.json`, `plain.json` and `federation.json`, and with `reachedPublishers` also `federation-reached.json`: every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
+5. **Query sets.** `generated/queries/service.json`, `plain.json` and `federation.json`, and with `reachedPublishers` also `federation-reached.json` (and `federation-reached-documents.json` when the list has documents): every instance with its query file, its context (sources, and with `sourceNamespaces` the namespace of every endpoint), the publishers known for it and its reference answer (paths relative to `generated/`). This step always runs, also when generation is skipped.
 
 Generation is skipped when `generated/fedshop-discovery.json` exists; it records both images and their IDs, and the generation commands when they are set. `prepare` stops with an error when the commands it records differ from the experiment's, so a changed command never runs against data it didn't make. `jbr prepare -f` regenerates from scratch: it removes `generated/benchmark`, `logs` and `queries` and the database volumes first.
 
@@ -77,6 +77,7 @@ The engine is the `hookSparqlEndpoint` hook, a SPARQL endpoint on the experiment
 | `plain` | the seed documents and the known SPARQL endpoints |
 | `federation` | every publisher's SPARQL endpoint, known or not, and no documents (since 0.5.0) |
 | `federation-reached` | only the SPARQL endpoints of the publishers `reachedPublishers` lists for the instance, and no documents (since 0.7.0) |
+| `federation-reached-documents` | as `federation-reached`, plus the documents of publishers without an endpoint that the list names for the instance (since 0.8.0) |
 
 The `federation` form is for federation engines such as FedX, which expect the federation up front and do not
 traverse: it runs the plain query, scored against the plain reference. Publishers without an endpoint (in FedShop the
@@ -101,6 +102,22 @@ when `reachedPublishers` is set, and stops with an error when an instance has no
 generated query (the benchmark was generated again, differently), or when a publisher is unknown or has no endpoint.
 Choosing `queryForm: federation-reached` without `reachedPublishers` fails at once.
 
+The `federation-reached-documents` form (since 2026-12-17, 0.8.0) adds to those endpoints the documents the list
+names for the instance (`documents`, URLs), documents of publishers without an endpoint, as plain document sources.
+*Why:* `federation-reached` cannot reach the data of publishers without an endpoint (in FedShop the taxonomy and the
+reviewers), so answers that need it are incomplete; with the documents link traversal fetched for the instance, a
+federation engine gets all the data traversal used. The list then holds, per instance:
+
+```json
+{ "query": "<SHA-256>", "publishers": [ "producer12" ],
+  "documents": [ "http://fedshop-proxy:3000/taxonomy/", "http://fedshop-proxy:3000/reviewer7/profile" ] }
+```
+
+`prepare` writes this form only when every instance of the list has `documents` (a list from before 0.8.0 has none,
+and `federation-reached` reads it as before), stops with an error when only some have them, and when a document is
+not under the storage of a publisher without an endpoint. Choosing this form with a list without documents fails at
+`prepare`.
+
 #### Making the list from an earlier run
 
 The `federation-reached` form depends on an earlier run: a link-traversal engine has to run the same benchmark first,
@@ -122,6 +139,13 @@ and the list is taken from what that run did. The package ships the extractor as
    repetitions (the run is then not a fixed reference), when the run lacks an instance of `generated/`, or when a
    publisher is unknown or has no endpoint. It prints how many publishers each template got. `--from` is stored in
    the file, so the list says which run it came from.
+
+   For the `federation-reached-documents` form, run the traversal combination with `proxyRequestLog` and add
+   `--requests <its output/proxy-requests.jsonl>`: every instance then also gets the documents (GET, status 2xx;
+   documents, containers and storage roots) the run fetched from publishers without an endpoint. The log is split into
+   executions by its label, warm-ups included, and the command stops when an instance's documents differ between
+   executions or when the log holds another number of executions than `proxy-stats.jsonl`. `--with-warmup` also
+   compares the warm-up executions' endpoints, for a run of one repetition.
 3. Set `reachedPublishers` to that file and prepare without `-f`, so `generated/` is not made again. If it is
    generated again differently, the query hashes no longer match and `prepare` refuses the list.
 
@@ -168,8 +192,8 @@ Per execution:
 | `configOverrides` | `input/discovery-overrides.yaml` | the benchmark's parameters |
 | `dataGenerationCommand` | absent | a shell command that writes the data instead of `catalog`, `members` and `publish` (see "Other data and workloads") |
 | `workloadGenerationCommand` | absent | a shell command that writes the workload instead of `build-workload` (see "Other data and workloads") |
-| `queryForm` | `plain` | `service`, `plain`, `federation` or `federation-reached` (see "Engine") |
-| `reachedPublishers` | absent | the file of publishers per instance for the `federation-reached` form, relative to the experiment's directory (see "Engine") |
+| `queryForm` | `plain` | `service`, `plain`, `federation`, `federation-reached` or `federation-reached-documents` (see "Engine") |
+| `reachedPublishers` | absent | the file of publishers (and documents) per instance for the `federation-reached` forms, relative to the experiment's directory (see "Engine") |
 | `sourceNamespaces` | true | map every endpoint among a query's sources to its publisher's storage (see "Engine") |
 | `queryInstances` | `[]` | the instances of every template to run, such as `[0]` for one query per template; empty runs all |
 | `endpointUrl` | `http://localhost:3001/sparql` | the engine's endpoint, from the host |

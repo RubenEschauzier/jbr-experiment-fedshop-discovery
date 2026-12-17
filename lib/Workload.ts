@@ -15,18 +15,42 @@ import * as fs from 'fs-extra';
  * - federation-reached (plain.sparql): as federation, but the sources are only the endpoints of the publishers a
  *   reached-publishers list (IReachedPublishers) names for the instance, such as those link traversal reached for it:
  *   a federation engine given exactly the endpoints it needs, its best case. Written only when such a list is given.
+ * - federation-reached-documents (plain.sparql): as federation-reached, plus the documents of publishers without an
+ *   endpoint that the list names for the instance (its documents), such as those link traversal fetched for it: the
+ *   data federation-reached cannot reach (in FedShop the taxonomy and the reviewers). Written only when the list
+ *   has documents.
  */
 export const FORMS: Record<string, { query: string; reference: string }> = {
   service: { query: 'injected.sparql', reference: 'results.csv' },
   plain: { query: 'plain.sparql', reference: 'plain-results.csv' },
   federation: { query: 'plain.sparql', reference: 'plain-results.csv' },
   'federation-reached': { query: 'plain.sparql', reference: 'plain-results.csv' },
+  'federation-reached-documents': { query: 'plain.sparql', reference: 'plain-results.csv' },
 };
 
 /**
  * The forms that need a reached-publishers list (IReachedPublishers).
  */
-export const FORMS_WITH_REACHED = new Set([ 'federation-reached' ]);
+export const FORMS_WITH_REACHED = new Set([ 'federation-reached', 'federation-reached-documents' ]);
+
+/**
+ * The forms that also need the documents of a reached-publishers list (IReachedPublishers).
+ */
+export const FORMS_WITH_DOCUMENTS = new Set([ 'federation-reached-documents' ]);
+
+/**
+ * Whether a reached-publishers list has documents: true if every instance has them, false if none has; fails if
+ * only some have.
+ */
+export function hasReachedDocuments(reached: IReachedPublishers): boolean {
+  const entries = Object.entries(reached.instances);
+  const without = entries.filter(([ , entry ]) => !Array.isArray(entry.documents)).map(([ key ]) => key);
+  if (without.length > 0 && without.length < entries.length) {
+    throw new Error(`The reached-publishers list (from ${reached.from}) has documents for some instances, ` +
+      `but not for ${without.join(', ')}`);
+  }
+  return entries.length > 0 && without.length === 0;
+}
 
 /**
  * The publishers whose endpoints are the sources of each instance in the federation-reached form.
@@ -40,6 +64,11 @@ export interface IReachedPublishers {
     query: string;
     /** Publisher names, as publishers.json names them. */
     publishers: string[];
+    /**
+     * URLs of documents of publishers without an endpoint, the extra sources of the federation-reached-documents
+     * form. Absent in lists without documents (made before 0.8.0, or without the run's request log).
+     */
+    documents?: string[];
   }>;
 }
 
@@ -166,6 +195,14 @@ export async function writeQueryInstances(
         context = { sources: allEndpoints, lenient: true };
       } else if (form === 'federation-reached') {
         context = { sources: reachedEndpoints(reached!, `${template}#${id}`, query, publishers), lenient: true };
+      } else if (form === 'federation-reached-documents') {
+        context = {
+          sources: [
+            ...reachedEndpoints(reached!, `${template}#${id}`, query, publishers),
+            ...reachedDocuments(reached!, `${template}#${id}`, publishers),
+          ],
+          lenient: true,
+        };
       } else {
         context = {
           sources: [ ...seeds, ...form === 'plain' ? knownEndpoints : [] ],
@@ -224,6 +261,35 @@ export function reachedEndpoints(
 }
 
 /**
+ * The documents a reached-publishers list names for one instance, in the list's order. Fails when the entry has no
+ * documents, or when a document is not under the storage of a publisher without an endpoint (such a publisher's data
+ * is reached through its endpoint). Call after reachedEndpoints, which checks the entry and its query hash.
+ */
+export function reachedDocuments(
+  reached: IReachedPublishers,
+  key: string,
+  publishers: Record<string, IPublisher>,
+): string[] {
+  const documents = reached.instances[key].documents;
+  if (!Array.isArray(documents)) {
+    throw new Error(`The reached-publishers list (from ${reached.from}) has no documents for ${key}: make it from ` +
+      `a run with the request log (fedshop-discovery-reached-publishers --requests)`);
+  }
+  return [ ...new Set(documents) ].map(url => {
+    const name = decodeURIComponent(new URL(url).pathname.split('/').find(Boolean) ?? '');
+    const publisher = publishers[name];
+    if (!publisher || !url.startsWith(publisher.storage)) {
+      throw new Error(`The reached-publishers list names a document of no publisher for ${key}: ${url}`);
+    }
+    if (publisher.endpoint) {
+      throw new Error(`The reached-publishers list names a document of ${name}, which has an endpoint, for ${key}: ` +
+        url);
+    }
+    return url;
+  });
+}
+
+/**
  * The IRIs of a seeds file (SEEDS_FILE), without empty lines and #-comments; none if it doesn't exist.
  */
 export async function readSeedsFile(path: string): Promise<string[]> {
@@ -236,6 +302,11 @@ export async function readSeedsFile(path: string): Promise<string[]> {
 }
 
 export async function readQueryInstances(generated: string, form: string): Promise<IQueryInstance[]> {
+  if (!await fs.pathExists(Path.join(generated, 'queries', `${form}.json`))) {
+    throw new Error(`generated/queries/${form}.json does not exist: prepare writes the ${[ ...FORMS_WITH_REACHED ]
+      .join(' and ')} forms only with reachedPublishers, and the ${[ ...FORMS_WITH_DOCUMENTS ].join(' and ')} form ` +
+      'only when that list has documents');
+  }
   const entries: IQueryInstanceEntry[] = await fs.readJson(Path.join(generated, 'queries', `${form}.json`));
   return await Promise.all(entries.map(async({ queryFile, ...entry }) => ({
     ...entry,
