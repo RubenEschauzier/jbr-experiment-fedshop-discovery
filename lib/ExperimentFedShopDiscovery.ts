@@ -189,6 +189,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
   public readonly virtuosoBuffersMain: number;
   public readonly virtuosoBuffersKnown: number;
   public readonly virtuosoIriCacheSize: number;
+  public readonly virtuosoThreadsPerQuery: number;
   public readonly virtuosoResourcesMain: DockerResourceConstraints | undefined;
   public readonly virtuosoResourcesKnown: DockerResourceConstraints | undefined;
   public readonly cssResources: DockerResourceConstraints | undefined;
@@ -227,6 +228,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
     this.virtuosoBuffersMain = options.virtuosoBuffersMain;
     this.virtuosoBuffersKnown = options.virtuosoBuffersKnown;
     this.virtuosoIriCacheSize = options.virtuosoIriCacheSize ?? 10_000_000;
+    this.virtuosoThreadsPerQuery = options.virtuosoThreadsPerQuery ?? 1;
     this.virtuosoResourcesMain = options.virtuosoResourcesMain;
     this.virtuosoResourcesKnown = options.virtuosoResourcesKnown;
     this.cssResources = options.cssResources;
@@ -656,6 +658,7 @@ export class ExperimentFedShopDiscovery implements Experiment {
           `VIRT_Parameters_NumberOfBuffers=${buffers}`,
           `VIRT_Parameters_MaxDirtyBuffers=${Math.round(buffers * 0.75)}`,
           `VIRT_Parameters_IriCacheSize=${this.virtuosoIriCacheSize}`,
+          `VIRT_Parameters_ThreadsPerQuery=${this.virtuosoThreadsPerQuery}`,
         ],
         hostConfig: {
           Binds: [
@@ -843,6 +846,11 @@ export class ExperimentFedShopDiscovery implements Experiment {
       const ini = await this.execIn(container, [ 'cat', '/database/virtuoso.ini' ]);
       const configured = Number(/^\s*IriCacheSize\s*=\s*(\d+)/mu.exec(ini)?.[1] ?? 0);
       const buffers = Number(/^\s*NumberOfBuffers\s*=\s*(\d+)/mu.exec(ini)?.[1] ?? 0);
+      const threadsPerQuery = Number(/^\s*ThreadsPerQuery\s*=\s*(\d+)/mu.exec(ini)?.[1] ?? 0);
+      if (threadsPerQuery !== this.virtuosoThreadsPerQuery) {
+        throw new Error(`The ${which} database runs with ThreadsPerQuery ${threadsPerQuery || 'unset'}, not ` +
+          `virtuosoThreadsPerQuery (${this.virtuosoThreadsPerQuery})`);
+      }
       // Virtuoso's own default below 101 (rdf_core.c)
       const size = configured > 100 ? configured : Math.min(500_000, Math.floor(buffers / 2));
       const prefixSize = Math.floor(size / 10);
@@ -930,6 +938,10 @@ export class ExperimentFedShopDiscovery implements Experiment {
     }
     context.logger.info(`Restoring the ${which} database from its pristine copy`);
     await this.copyVolume(pristine, this.volumeName(context, which));
+    // Virtuoso's image writes the VIRT_ settings into virtuoso.ini only when it creates a database, so a setting
+    // that may differ from when the data was loaded is written into the serving copy here
+    await this.runInVolume(this.volumeName(context, which), [ 'sed', '-i',
+      `s/^ThreadsPerQuery[ \t]*=.*/ThreadsPerQuery          = ${this.virtuosoThreadsPerQuery}/`, '/to/virtuoso.ini' ]);
   }
 
   /** Replaces the contents of the volume `to` (created if needed) by those of the volume `from`. */
@@ -938,16 +950,21 @@ export class ExperimentFedShopDiscovery implements Experiment {
       // The volume does not exist
     });
     await this.dockerode.createVolume({ Name: to });
+    await this.runInVolume(to, [ 'cp', '-a', '/from/.', '/to/' ], from);
+  }
+
+  /** Runs a command in the Virtuoso image with the volume `to` at /to, and `from` (read-only) at /from if given. */
+  private async runInVolume(to: string, command: string[], from?: string): Promise<void> {
     const container = await this.dockerode.createContainer({
       Image: this.virtuosoImage,
-      Entrypoint: [ 'cp', '-a', '/from/.', '/to/' ],
-      HostConfig: { Binds: [ `${from}:/from:ro`, `${to}:/to` ]},
+      Entrypoint: command,
+      HostConfig: { Binds: [ ...from ? [ `${from}:/from:ro` ] : [], `${to}:/to` ]},
     });
     try {
       await container.start();
       const { StatusCode: status } = await container.wait();
       if (status !== 0) {
-        throw new Error(`Copying volume ${from} to ${to} failed with exit code ${status}`);
+        throw new Error(`${command.join(' ')} on volume ${to} failed with exit code ${status}`);
       }
     } finally {
       await container.remove({ force: true }).catch(() => {
@@ -1099,6 +1116,13 @@ export interface IExperimentFedShopDiscoveryArgs {
    * @default {10000000}
    */
   virtuosoIriCacheSize?: number;
+  /**
+   * Virtuoso ThreadsPerQuery of both containers: the threads one query may use. Written into the serving databases
+   * at every run, so it needs no jbr prepare -f. With the image's 4, the main container (2 cores) intermittently got
+   * stuck under the claim filter's concurrent requests, burning 3-20x the CPU for the same answers (2026-12-18).
+   * @default {1}
+   */
+  virtuosoThreadsPerQuery?: number;
   /**
    * CPU and memory limits of the main Virtuoso container (the discovered services) while serving;
    * absent is unlimited.
