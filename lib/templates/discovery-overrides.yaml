@@ -1,66 +1,62 @@
 # The benchmark's parameters: keys of the `discovery` section of the FedShop config, merged over it.
-# These are the benchmark's values for link-traversal engines: fewer reviewers per site, the brands'
-# fs:listingOf triples instead of rdfs:seeAlso links, and 5 country markets without global brands, so that
-# what a query can reach stays small enough to traverse.
+# These are the values of the default scale of FedShop-discovery (docs/configuration.md in the benchmark).
 # The experiment adds its own keys for where outputs go and where Virtuoso runs; don't set
 # workdir, virtuoso.* or proxy.control_port here.
-
-# Every publisher's storage is <base_url><publisher>/, and the query services are on the same host,
-# on their own ports. The host is the proxy's container: engines on the experiment's network reach it.
-base_url: "http://fedshop-proxy:3000/"
-known:                         # shops and review sites known up front, where the engine starts (the taxonomy never is: documents only)
+base_url: "http://fedshop-proxy:3000/"   # the proxy's name on the network of the experiment
+known:                         # shops and review sites known before execution, drawn per market
   ratio: 0.5
   seed: 42
-layout:                        # how publishers group their entities into documents (every IRI resolves to its document)
-  shops:                       # shares, stratified over known or not; the rest: a document per offer
-    product_pages: 1.0         # a page per product, holding its offers: <shop>/Product42#Offer7
-  review_sites:                # shares, stratified over known or not; the rest: a document per review
-    product_pages: 0.5         # a page per product, holding its reviews: <site>/Product42#Review9
-    by_day: 0.5                # a document per review date: <site>/reviews/2007-03-05#Review9
-  brands: by-month             # a document per publish month (<brand>/products/2005-06#Product77); or per-product
-  dataset_links: true          # every document links to its storage root: <doc> void:inDataset <publisher/>
+layout:                        # how publishers group their entities into documents
+  shops:
+    product_pages: 1.0         # share with a page per product, holding its offers: <shop>/products/Product42#Offer7
+  review_sites:
+    product_pages: 0.5         # share with a page per product, holding its reviews
+    by_day: 0.5                # share with a document per review date
+  brands: by-month             # by-month: a document per publish month; per-product: one per product
+  dataset_links: true          # every document links to its storage root with void:inDataset
   seed: 42
-members:                       # shops and review sites, generated with FedShop's templates against the product catalog
+members:                       # shops and review sites, generated with FedShop's templates
   shops: 20
   review_sites: 20
-  pool: 20000                  # products shops and review sites deal in
-  offers: 2000                 # average offers per shop (FedShop's normal_dist avg)
-  reviews: 10000               # average reviews per review site
-  reviews_per_reviewer: 100    # reviewers per site = reviews / 100 (≈2,100 reviewers instead of ≈9,300)
+  pool: 10000                  # products that shops and review sites deal in: the first ones of the catalog
+  offers: 1000                 # average offers per shop
+  reviews: 5000                # average reviews per review site
+  reviews_per_reviewer: 100
   seed: 42
-brands:                        # producers publish their products; never known, always discovered
-  products: 40000              # products in the catalog, over all brands (at least members.pool)
+watdiv:                        # makes WatDiv reproducible (scripts/watdiv-seed.patch)
+  seed: 42
+  today: "2026-11-16"          # end of the date ranges the templates leave open
+brands:                        # brands publish the products; they are always discovered
+  products: 30000              # products in the catalog, over all brands
   count: 400
-  zipf: 0.8
+  zipf: 0.6                    # brand size ~ rank^-zipf
   min_products: 20
-  type_spread: {1: 0.6, 2: 0.3, all: 0.1}   # product types available in 1 market, 2, or all
+  type_spread: {1: 0.6, 2: 0.3, all: 0.1}   # share of product types available in 1 market, 2, or all
   seed: 42
-services:                      # which discoverable publishers run a query service; known shops and review sites
-                               # always do, the taxonomy and reviewers never
-  select: largest              # largest: the largest publishers of a kind, this share of their number;
-                               # data: publishers in a seeded random order until they hold this share of the
-                               #   kind's data (a larger share keeps every service of a smaller one)
-  brands: 0.25                 # brands; their size is their products
-  shops: 1.0                   # discovered shops; their size is their offers
-  review_sites: 1.0            # discovered review sites; their size is their reviews
-  seed: 42                     # the order of select: data
-links:                         # no rdfs:seeAlso (followed for every query); the brand states fs:listingOf instead
+services:                      # share of the discoverable publishers' data behind a query service
+  select: data                 # data: publishers in a seeded random order until they hold the share;
+                               # largest: the largest publishers, the share of their number
+  brands: 1.0
+  shops: 1.0
+  review_sites: 1.0
+  seed: 42
+links:                         # rdfs:seeAlso links per listing: off, as traversal engines follow them for every query
   reviews: 0
   where_to_buy: 0
   also_reviewed: 0
   brand_where_to_buy: 0
   brand_reviews: 0
-  brand_listings: true         # <listing> fs:listingOf <product> for every listing, in the brand's product document
+  brand_listings: true         # brands state <listing> fs:listingOf <product> for every listing of their products
   seed: 42
-markets:                       # members and brands deal within their market; members.pool / count products each
+markets:                       # publishers deal within their market, which bounds what a query can reach
   count: 5
   countries: [[US], [UK, FR, ES], [DE, AT, RU], [JP, KR], [CN]]
-  global_brands: 0             # brands sold in every market bridge the markets: with 4, every analytical query reaches ~78k documents
+  global_brands: 0             # brands sold in every market
   global_share: 0.0
   seed: 42
 proxy:
-  port_offset: 10000           # the Solid server and the services listen on their public port + this
-  sample_ms: 50                # CPU and memory sampling interval for min/max (totals are exact)
+  port_offset: 10000
+  sample_ms: 50
 workload:
   per_template: 5
   max_candidates: 40
